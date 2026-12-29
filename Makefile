@@ -40,6 +40,8 @@ test-swap: tests/swap/swap.elf
 tests/swap/swap.elf: tests/swap/swap.c $(VMO) ; $(CC) $(CFLAGS) -DARMBOOT $(TEST) $^ $(filter-out -lwiiuse -lbte,$(LIBS)) -o $@
 test-disk: tests/disk/disk.elf
 tests/disk/disk.elf: tests/disk/disk.c source/starlet_io.c | build-arm ; $(CC) $(CFLAGS) -DARMBOOT $^ $(filter-out -lwiiuse -lbte,$(LIBS)) -o $@
+test-blk: tests/blk/blk.elf
+tests/blk/blk.elf: tests/blk/blk.c source/starlet_io.c | build-arm ; $(CC) $(CFLAGS) -DARMBOOT $^ $(filter-out -lwiiuse -lbte,$(LIBS)) -o $@
 FORCE:
 clean: ; rm -rf build build-arm boot.dol ppcboot.elf
 .PHONY: all clean bootmii FORCE

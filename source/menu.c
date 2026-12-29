@@ -13,7 +13,7 @@
 #include "opt.h"
 
 #define NAME "WiiU4Wii"
-#define VERSION "0.000"
+#define VERSION "0.001"
 VmExtent g_ext[256] ATTRIBUTE_ALIGN(32); int g_next, g_swapdev; u32 g_ram;
 
 // ---- the text screen ------------------------------------------------------

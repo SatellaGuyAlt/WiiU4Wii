@@ -85,6 +85,9 @@ void xheap_free(void *heap, void *p) {
     else LOG("bad free %p", p);
     unlock(h);
 }
+#ifdef PROF
+unsigned xheap_used(void *heap, unsigned *total) { XHeap *h = heap; u32 n = 0; *total = 0; if (!h) return 0; lock(h); for (Blk *b = h->first; b; b = b->next) if (b->used) n += b->size + sizeof(Blk); *total = h->end - (u32)h; unlock(h); return n; }
+#endif
 u32 xheap_largest(void *heap, u32 align) {
     XHeap *h = heap; u32 best = 0;
     if (!h || h->tag != XTAG) return 0;

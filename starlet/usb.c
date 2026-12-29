@@ -82,11 +82,11 @@ static bool clear_halt(int q) {
     requeue(q);                                            // also zeroes our toggle
     return control(2, 1, 0, ep | (q == IN ? 0x80 : 0), 0) >= 0;
 }
-// len < 28 KB, any alignment
+// Up to 64 KB, any alignment: a descriptor covers five 4 KB pages, and seven can wait.
 static int bulk(int q, u32 buf, u32 len, u32 ms) {
     int first = s_head[q], n = 0; u32 done = 0;
     while (done < len) {
-        u32 k = len - done, room = 0x4000 - 0x1000 + (0x1000 - (buf & 0xfff));
+        u32 k = len - done, room = 0x5000 - ((buf + done) & 0xfff);
         if (k > room) k = room & ~511;
         enqueue(q, q == IN ? PID_IN : PID_OUT, buf + done, k, 0); done += k; n++;
     }
@@ -120,7 +120,7 @@ static int transfer(u32 lba, u32 n, u32 phys, bool in) {
         // The bounce buffer sits in MEM2: Hollywood's USB DMA to MEM1 is not
         // relied upon, and MEM2 buffers are used directly.
         bool bounce = phys < 0x10000000;
-        u32 k = BOUNCE_SIZE / 512; if (k > n) k = n;
+        u32 k = bounce ? BOUNCE_SIZE / 512 : 128; if (k > n) k = n;     // a swap block is one command
         u32 at = bounce ? BOUNCE : phys, len = k * 512; int r = -1;
         if (bounce && !in) { dc_invalidaterange((void *)phys, len); memcpy32((void *)BOUNCE, (void *)phys, len); }
         for (int try = 0; try < 4 && r; try++) {

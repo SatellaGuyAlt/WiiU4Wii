@@ -45,17 +45,25 @@ int main(void) {
     printf("swap file: %d extents, first %u+%u\n", n, ext[0].lba, ext[0].count); if (n < 0) n = 0;
     for (u32 i = 0, left = MB * 2048u; i < (u32)n; i++) { if (ext[i].count > left) ext[i].count = left; left -= ext[i].count; if (!left) n = i + 1; }
     u32 lo = (u32)SYS_GetArena2Lo();
+#define LOW 400000
+#ifdef LOW
+    static u8 low[LOW]; g_vm_low = low; g_vm_lowsize = LOW;
+#endif
     u32 got = vm_init((void *)lo, 12 << 20, 96 << 20, DEV < 0 ? 0 : DEV, ext, n); printf("window %u MB\n", (unsigned)(got >> 20)); npg = got / 4096; gen = calloc(npg, 1);
     u64 t0 = gettime(); double f = 0.1; // a float held across faults must survive
     for (u32 i = 0; i < npg; i++) { gen[i] = 1; fill(i, 1, (u32 *)(VM_BASE + i * 4096)); f += 0.25; }
     printf("first pass over %u MB: %u ms\n", (unsigned)(got >> 20), (unsigned)ticks_to_millisecs(gettime() - t0));
+    t0 = gettime(); volatile u32 *din = &g_vm.disk_in; u32 d0 = *din; static u32 chk[1024];              // in order, with a little work on each page
+    for (u32 i = 0; i < npg; i++) { fill(i, 1, chk); if (memcmp((void *)(VM_BASE + i * 4096), chk, 4096)) bad++; }
+    printf("in order over %u MB: %u ms, %u pages from disk\n", (unsigned)(got >> 20), (unsigned)ticks_to_millisecs(gettime() - t0), (unsigned)(*din - d0));
     lwp_t t[2]; for (int i = 0; i < 2; i++) LWP_CreateThread(&t[i], worker, (void *)i, NULL, 16384, 60);
-    for (int s = 0; s < 60 * 20; s++) VIDEO_WaitVSync();
+    for (int s = 0; s < 60 * 12; s++) VIDEO_WaitVSync();
     stop = 1; for (int i = 0; i < 2; i++) LWP_JoinThread(t[i], NULL);
     static u32 tmp[1024]; for (u32 i = 0; i < npg; i++) { fill(i, gen[i], tmp); if (memcmp((void *)(VM_BASE + i * 4096), tmp, 4096)) bad++; f += 0.25; }
     if (f != 0.1 + npg * 0.5) bad++;
     VmStats *v = &g_vm;
     printf("faults %u soft %u | from pool %u disk %u fill %u | evict %u clean %u packed %u raw %u uniform %u | blocks out %u in %u compactions %u\n", v->faults, v->soft, v->pool_in, v->disk_in, v->zero, v->evict, v->clean, v->packed, v->raw, v->uniform, v->blk_out, v->blk_in, v->compact);
+    printf("tables %u KB\n", v->tables * 4);
     printf("ratio %u%%, disk %u ms, pack %u us/page, unpack %u ms total\n", (unsigned)(v->out_bytes * 100 / v->in_bytes), (unsigned)ticks_to_millisecs(v->disk_ticks), (unsigned)(ticks_to_microsecs(v->pack_ticks) / (v->packed + v->raw)), (unsigned)ticks_to_millisecs(v->unpack_ticks));
     printf("swap test: %u+%u random operations, %u wrong: %s\n", ops[0], ops[1], bad, bad ? "FAIL" : "PASS");
     for (;;) VIDEO_WaitVSync();

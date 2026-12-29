@@ -27,11 +27,14 @@ extern void vm_dsi(void);
 
 typedef struct { u16 frame, size; u32 loc; } Page;       // frame+1; packed size, 0 = no copy
 enum { UNIFORM = 1 };                                    // size 1: loc is the word it is filled with
-VmStats g_vm; u32 g_vm_size; bool g_vm_sparse;
+VmStats g_vm; u32 g_vm_size; bool g_vm_sparse; u8 *g_vm_low; u32 g_vm_lowsize;
 static KMutex s_lock, s_rd; static KCondVar s_cv;           // s_rd: one reader at a time, taken before s_lock
 #define NIO 12
 static u32 *s_htab; static u32 s_hmask;
-static Page *s_pg; static u32 *s_owner; static u8 *s_pinned;   // per page; per frame
+// The table of pages comes in pieces of 512 (2 MB of the window), made when first touched: most of a big window never is.
+static Page **s_dir, s_none[512]; static u32 *s_owner;
+#define PAGE(pg) (&s_dir[(pg) >> 9][(pg) & 511])
+static u8 *s_pinned;   // per page; per frame
 static u8 *s_frames, *s_pool, *s_io; static u32 s_nframe, s_hand, s_npage, s_fresh;
 static u16 *s_live, *s_seg; static u16 *s_blkof;   // per block; per pool segment
 static u32 s_nblk, s_nseg, s_open, s_off, s_openseg, s_oldest, s_blkhand;
@@ -52,12 +55,12 @@ static void tlb(u32 pg) { __asm__ volatile("sync; tlbie %0; sync; isync" :: "r"(
 static u8 *s_dirty;                                      // per frame: changed bit kept when a PTE goes
 static void pte_drop(u32 pg) {
     u32 *e = pte_find(pg); if (!e) return;
-    e[0] = 0; tlb(pg); if (e[1] & 0x80) s_dirty[s_pg[pg].frame - 1] = 1;
+    e[0] = 0; tlb(pg); if (e[1] & 0x80) s_dirty[PAGE(pg)->frame - 1] = 1;
 }
 static void pte_set(u32 pg) {
     u32 *g = pteg(pg), *e = NULL; for (int i = 0; i < 8; i++) if (!(g[i * 2] >> 31)) { e = g + i * 2; break; }
     if (!e) { static u32 r; e = g + (r++ & 7) * 2; u32 vs = e[0] >> 7 & 0xffffff; pte_drop((vs - 4) << 16 | (e[0] & 63) << 10 | (((u32)(g - s_htab) >> 4 ^ vs) & 1023)); }   // full group: push one out
-    e[1] = phys(s_frames + (s_pg[pg].frame - 1) * PG) | 0x100 | 2; __asm__ volatile("eieio"); e[0] = PTE0(pg); __asm__ volatile("sync");
+    e[1] = phys(s_frames + (PAGE(pg)->frame - 1) * PG) | 0x100 | 2; __asm__ volatile("eieio"); e[0] = PTE0(pg); __asm__ volatile("sync");
 }
 
 // ---- disk --------------------------------------------------------------------
@@ -93,7 +96,7 @@ static void compact(u32 b, const u8 *src) {
     g_vm.compact++;
     for (u32 o = 0; o + 8 <= BLK; ) {
         u32 h = *(u32 *)(src + o); if (!h) break;
-        u32 pg = (h >> 13) - 1, sz = h & 0x1fff; Page *p = &s_pg[pg];
+        u32 pg = (h >> 13) - 1, sz = h & 0x1fff; Page *p = PAGE(pg);
         if (p->size == sz && p->loc == (b << 14 | (o + 4) >> 2)) { s_live[b]--; p->size = 0; append(pg, src + o + 4, sz); }
         o += 4 + ((sz + 3) & ~3);
     }
@@ -139,13 +142,13 @@ static void append(u32 pg, const void *data, u32 size) {
     }
     u8 *d = s_pool + s_openseg * BLK + s_off;
     *(u32 *)d = (pg + 1) << 13 | size; memcpy(d + 4, data, size);
-    s_pg[pg].size = size; s_pg[pg].loc = s_open << 14 | (s_off + 4) >> 2; s_live[s_open]++;
+    PAGE(pg)->size = size; PAGE(pg)->loc = s_open << 14 | (s_off + 4) >> 2; s_live[s_open]++;
     s_off += need; if (s_off + 4 <= BLK) *(u32 *)(s_pool + s_openseg * BLK + s_off) = 0;
 }
 
 // ---- frames ----------------------------------------------------------------------
 static void page_out(u32 pg, const u8 *f) {
-    Page *p = &s_pg[pg]; drop(p);
+    Page *p = PAGE(pg); drop(p);
     const u32 *w = (const u32 *)f; u32 i = 1; while (i < PG / 4 && w[i] == w[0]) i++;
     if (i == PG / 4) { p->size = UNIFORM; p->loc = w[0]; g_vm.uniform++; return; }
     u64 t = gettime(); u32 n = cpage_pack(f, s_tmp, 3900, s_hash); g_vm.pack_ticks += gettime() - t;
@@ -153,10 +156,10 @@ static void page_out(u32 pg, const u8 *f) {
     append(pg, n ? s_tmp : f, n ? n : PG);
     if (s_nfseg < 2) reclaim();
 }
-static bool idle(u32 pg) { u32 f = s_pg[pg].frame, *e; return f && !s_pinned[f - 1] && (!(e = pte_find(pg)) || !(e[1] & 0x100)); }
+static bool idle(u32 pg) { u32 f = PAGE(pg)->frame, *e; return f && !s_pinned[f - 1] && (!(e = pte_find(pg)) || !(e[1] & 0x100)); }
 static void evict(u32 f) {
-    u32 pg = s_owner[f]; pte_drop(pg); s_pg[pg].frame = 0; s_owner[f] = ~0u; g_vm.evict++;
-    if (s_dirty[f] || !s_pg[pg].size) page_out(pg, s_frames + f * PG); else g_vm.clean++;
+    u32 pg = s_owner[f]; pte_drop(pg); PAGE(pg)->frame = 0; s_owner[f] = ~0u; g_vm.evict++;
+    if (s_dirty[f] || !PAGE(pg)->size) page_out(pg, s_frames + f * PG); else g_vm.clean++;
     s_dirty[f] = 0; s_free[s_nfree++] = f;
 }
 static void make_room(void) {                            // the clock picks a page, its idle neighbours go with it
@@ -167,7 +170,7 @@ static void make_room(void) {                            // the clock picks a pa
         u32 pg = s_owner[f], *e = pte_find(pg);
         if (e && e[1] & 0x100) { __asm__ volatile("sync"); ((u8 *)e)[6] = (e[1] >> 8 & 0xff) & ~1; tlb(pg); continue; }   // used lately
         if (!s_next) { evict(f); return; }
-        for (u32 q = pg & ~15, end = q + 16; q < end && q < s_npage; q++) if (idle(q)) evict(s_pg[q].frame - 1);
+        for (u32 q = pg & ~15, end = q + 16; q < end && q < s_npage; q++) if (idle(q)) evict(PAGE(q)->frame - 1);
         return;
     }
 }
@@ -190,12 +193,13 @@ static sptr cleaner(void *a) {
 }
 static int cached(u32 b) { for (u32 k = 0; k < s_nio; k++) if (s_iobl[k] == b) return k; return -1; }
 static bool on_disk(const Page *p) { return p->size > UNIFORM && s_seg[p->loc >> 14] == NOSEG && cached(p->loc >> 14) < 0; }
+static int slot(void) { u32 k = 0; for (u32 i = 1; i < s_nio; i++) if (s_ioage[i] < s_ioage[k]) k = i; return k; }
 static void unpack(const Page *p, const u8 *src, u8 *f) {
     if (p->size == PG) { memcpy(f, src, PG); return; }
     u64 t = gettime(); if (cpage_unpack(src, f) != f + PG) die("a page came back damaged"); g_vm.unpack_ticks += gettime() - t;
 }
 static void page_in(u32 pg, u8 *f) {                     // from anywhere but the disk
-    Page *p = &s_pg[pg];
+    Page *p = PAGE(pg);
     if (p->size <= UNIFORM) {
         u32 v = p->size ? p->loc : 0, *w = (u32 *)f; g_vm.zero++;
         if (!v) for (u32 i = 0; i < PG; i += 32) __asm__ volatile("dcbz %0, %1" :: "b"(f), "r"(i) : "memory"); else for (int i = 0; i < 1024; i++) w[i] = v;
@@ -205,22 +209,21 @@ static void page_in(u32 pg, u8 *f) {                     // from anywhere but th
     if (s_seg[b] != NOSEG) { g_vm.pool_in++; unpack(p, s_pool + s_seg[b] * BLK + o, f); }
     else { int k = cached(b); g_vm.disk_in++; s_ioage[k] = ++s_iot; unpack(p, s_io + k * BLK + o, f); }
 }
-static void install(u32 pg, u32 f) { s_pg[pg].frame = f + 1; s_owner[f] = pg; s_dirty[f] = 0; g_vm.faults++; }
+static void install(u32 pg, u32 f) { PAGE(pg)->frame = f + 1; s_owner[f] = pg; s_dirty[f] = 0; g_vm.faults++; }
 // Reads what page pg needs; locks as in touch(). True: the page is in.
 static bool fetch(u32 pg) {
-    Page *p = &s_pg[pg]; bool done = false;
+    Page *p = PAGE(pg); bool done = false;
     KMutexUnlock(&s_lock); KMutexLock(&s_rd); KMutexLock(&s_lock);
     if (!p->frame && on_disk(p)) {                       // nobody else was faster
         u32 loc = p->loc, size = p->size, b = loc >> 14, o = (loc & 0x3fff) << 2, m = 0, near = 0;
-        for (u32 q = pg & ~15, e = q + 16; q < e && q < s_npage; q++) near += q != pg && !s_pg[q].frame && s_pg[q].size > UNIFORM && s_pg[q].loc >> 14 == b;
+        for (u32 q = pg & ~15, e = q + 16; q < e && q < s_npage; q++) near += q != pg && !PAGE(q)->frame && PAGE(q)->size > UNIFORM && PAGE(q)->loc >> 14 == b;
         while (m < 8 && s_miss[m] != b) m++;
         s_rdblk = b; s_rdbad = false;
         if (near >= 2 || m < 8) {                        // neighbours in there, or the second miss: take it all
-            u32 k = 0; for (u32 i = 1; i < s_nio; i++) if (s_ioage[i] < s_ioage[k]) k = i;
-            s_iobl[k] = ~0u; if (m < 8) s_miss[m] = ~0u; g_vm.blk_in++; KMutexUnlock(&s_lock); disk(false, b, 0, BLK, s_io + k * BLK); KMutexLock(&s_lock);
+            u32 k = slot(); s_iobl[k] = ~0u; if (m < 8) s_miss[m] = ~0u; g_vm.blk_in++; KMutexUnlock(&s_lock); disk(false, b, 0, BLK, s_io + k * BLK); KMutexLock(&s_lock);
             if (!s_rdbad) {
                 s_iobl[k] = b; s_ioage[k] = ++s_iot;     // the neighbours come along; unmapped, so the clock takes them first if nobody looks
-                for (u32 q = pg & ~15, e = q + 16; q < e && q < s_npage && s_nfree > 1; q++) if (q != pg && !s_pg[q].frame && s_pg[q].size > UNIFORM && s_pg[q].loc >> 14 == b) { u32 f = s_free[--s_nfree]; page_in(q, s_frames + f * PG); install(q, f); g_vm.faults--; g_vm.ahead++; }
+                for (u32 q = pg & ~15, e = q + 16; q < e && q < s_npage && s_nfree > 1; q++) if (q != pg && !PAGE(q)->frame && PAGE(q)->size > UNIFORM && PAGE(q)->loc >> 14 == b) { u32 f = s_free[--s_nfree]; page_in(q, s_frames + f * PG); install(q, f); g_vm.faults--; g_vm.ahead++; }
             }
         } else {
             u32 a = o & ~511, e = (o + size + 511) & ~511; static u32 r; s_miss[r++ & 7] = b; g_vm.one_in++;
@@ -232,7 +235,8 @@ static bool fetch(u32 pg) {
     KMutexUnlock(&s_rd); return done;
 }
 static void touch(u32 pg, bool pin) {
-    u64 t = gettime(); KMutexLock(&s_lock); Page *p = &s_pg[pg];
+    u64 t = gettime(); KMutexLock(&s_lock); if (s_dir[pg >> 9] == s_none) { u32 f = frame_get(); s_dir[pg >> 9] = memset(s_frames + f * PG, 0, PG); g_vm.tables++; }
+    Page *p = PAGE(pg);
     if (p->frame) g_vm.soft++;
     while (!p->frame) {
         if (on_disk(p)) { if (fetch(pg)) break; continue; }
@@ -248,7 +252,7 @@ static void touch(u32 pg, bool pin) {
 void vm_discard(void *d, u32 len) {
     if (len < PG || !g_vm_size || !VM_IS(d)) return;
     KMutexLock(&s_lock);
-    for (u32 a = ((u32)d - VM_BASE + PG - 1) / PG, e = ((u32)d + len - VM_BASE) / PG; a < e && a < s_npage; a++) if (!s_pg[a].frame && s_pg[a].size) { drop(&s_pg[a]); g_vm.discard++; }
+    for (u32 a = ((u32)d - VM_BASE + PG - 1) / PG, e = ((u32)d + len - VM_BASE) / PG; a < e && a < s_npage; a++) if (!PAGE(a)->frame && PAGE(a)->size) { drop(PAGE(a)); g_vm.discard++; }
     KMutexUnlock(&s_lock);
 }
 #ifdef PROF                          // who waits for pages while a frame is drawn: per caller, faults / disk reads / ms
@@ -286,9 +290,12 @@ u32 vm_init(void *ram, u32 size, u32 want, int dev, const VmExtent *ext, int n) 
     s_ext = ext; s_next = n; s_dev = dev; s_nblk = sect / (BLK / 512);
     if (want > 0x3ff00000) want = 0x3ff00000;
     #define TAKE(al, len) ({ a = (a + (al) - 1) & ~((al) - 1); u32 r_ = a; a += (len); (void *)r_; })
-    u32 ht = size > 32 << 20 ? 262144 : 65536; s_htab = TAKE(ht, ht); s_hmask = ht / 64 - 1;
+    u32 ht = size > 32 << 20 ? 262144 : 65536; u32 gap[2][2] = { { (u32)g_vm_low + 31 & ~31, (u32)g_vm_low + g_vm_lowsize & ~31 } };
+    if (g_vm_lowsize > ht) { u32 h = (gap[0][1] - ht) & ~(ht - 1); if (h >= gap[0][0]) { s_htab = (u32 *)h; gap[1][0] = h + ht; gap[1][1] = gap[0][1]; gap[0][1] = h; } }
+    #define TAB(len) ({ u32 n_ = ((len) + 31) & ~31; int g_ = gap[0][1] - gap[0][0] >= n_ ? 0 : gap[1][1] - gap[1][0] >= n_ ? 1 : 2; void *p_; if (g_ < 2) { p_ = (void *)gap[g_][0]; gap[g_][0] += n_; } else p_ = TAKE(32, n_); p_; })
+    if (!s_htab) s_htab = TAKE(ht, ht); s_hmask = ht / 64 - 1;
     if (a + 0x180000 > end) return 0;
-    u32 meta = 8 * (want / PG) + 0x18000, room = end - a - meta, pool = room / 4;
+    u32 meta = want / PG / 128 + 0x18000, room = end - a - meta, pool = room / 4;
     if (n) { if (pool > 8 << 20) pool = 8 << 20; } else pool = room * 3 / 4;
     pool = (pool & ~(BLK - 1)); if (pool < 6 * BLK) return 0;
     s_nio = n && g_vm_sparse ? NIO : n ? 4 : 1; pool -= s_nio * BLK; s_nseg = pool / BLK;
@@ -299,11 +306,11 @@ u32 vm_init(void *ram, u32 size, u32 want, int dev, const VmExtent *ext, int n) 
     u32 fits = (n ? s_nblk - 12 : s_nseg - 5) * 15 * PG; if (want > fits && !(g_vm_sparse && n)) want = fits & ~0xfffff;
     if (!want) return 0;
     s_npage = want / PG;
-    s_pg = TAKE(32, s_npage * sizeof(Page)); s_live = TAKE(32, s_nblk * 2); s_seg = TAKE(32, s_nblk * 2); s_blkof = TAKE(32, s_nseg * 2);
+    u32 nd = (s_npage + 511) / 512; s_dir = TAB(nd * sizeof(Page *)); s_live = TAB(s_nblk * 2); s_seg = TAB(s_nblk * 2); s_blkof = TAB(s_nseg * 2);
     s_io = TAKE(32, BLK * s_nio); s_cio = TAKE(32, BLK); s_pool = TAKE(32, pool);
-    s_nframe = (end - a - 64) / (PG + 8); s_owner = TAKE(32, s_nframe * 4); s_free = TAKE(4, s_nframe * 2); s_pinned = TAKE(4, s_nframe); s_dirty = TAKE(4, s_nframe);
+    s_nframe = (end - a - 64) / PG; s_owner = TAB(s_nframe * 4); s_free = TAB(s_nframe * 2); s_pinned = TAB(s_nframe); s_dirty = TAB(s_nframe);
     s_frames = TAKE(PG, 0); s_nframe = (end - (u32)s_frames) / PG; if (s_nframe > 0xfffe) s_nframe = 0xfffe;
-    memset(s_htab, 0, ht); memset(s_pg, 0, s_npage * sizeof(Page)); memset(s_live, 0, s_nblk * 2); memset(s_seg, 0xff, s_nblk * 2);
+    memset(s_htab, 0, ht); for (u32 i = 0; i < nd; i++) s_dir[i] = s_none; memset(s_live, 0, s_nblk * 2); memset(s_seg, 0xff, s_nblk * 2);
     memset(s_blkof, 0xff, s_nseg * 2); memset(s_owner, 0xff, s_nframe * 4); memset(s_pinned, 0, s_nframe); memset(s_dirty, 0, s_nframe);
     memset(s_iobl, 0xff, sizeof s_iobl); memset(s_miss, 0xff, sizeof s_miss); s_nfseg = s_nseg; open_seg(0); s_oldest = s_nseg - 1;
     DCFlushRange(s_htab, ht);
@@ -323,7 +330,7 @@ u32 vm_init(void *ram, u32 size, u32 want, int dev, const VmExtent *ext, int n) 
 }
 #else
 bool vm_map_fast(void) { return false; }
-VmStats g_vm; u32 g_vm_size; bool g_vm_sparse;
+VmStats g_vm; u32 g_vm_size; bool g_vm_sparse; u8 *g_vm_low; u32 g_vm_lowsize;
 void vm_pin(void *p, u32 len) {}
 void vm_discard(void *d, u32 len) {}
 u32 vm_init(void *r, u32 s, u32 w, int d, const VmExtent *e, int n) { return 0; }
