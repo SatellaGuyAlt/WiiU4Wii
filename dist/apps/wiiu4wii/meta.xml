@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<app version="1">
+  <name>WiiU4Wii</name>
+  <version>0.000</version>
+  <short_description>Wii U emulator for the Wii</short_description>
+  <long_description>Runs Wii U homebrew (.wuhb, .rpx) and dumped games from /wiiu/apps on a Wii. The CPU code runs natively on Broadway; Cafe OS and GX2 are replaced. The menu follows the one of nullDC4Wii.</long_description>
+  <ahb_access/>
+</app>

@@ -1,0 +1,193 @@
+// The rest of coreinit plus vpad, padscore, proc_ui, nn_act, nsysnet and friends.
+#include "cafe.h"
+#include "vm.h"
+#include "latte.h"
+#include <stdarg.h>
+#include <coreinit/dynload.h>
+#include <coreinit/mcp.h>
+#include <coreinit/systeminfo.h>
+#include <coreinit/userconfig.h>
+#include <coreinit/time.h>
+#include <vpad/input.h>
+#include <proc_ui/procui.h>
+#include <ogc/cache.h>
+#include <tuxedo/sync.h>
+#include <coreinit/time.h>
+#include <time.h>
+#include <zlib.h>
+
+// ---- time ----------------------------------------------------------------
+// The guest derives its tick rate from OSGetSystemInfo, so reporting the Wii's
+// real clocks lets it use the time base unscaled.
+static OSSystemInfo s_info = { .busClockSpeed = 243000000, .coreClockSpeed = 729000000 };
+static OSSystemInfo *OSGetSystemInfo_(void) { return &s_info; }
+#ifdef CORES
+void stat_time(void);
+#else
+#define stat_time() (void)0
+#endif
+static OSTime OSGetSystemTime_(void) { stat_time(); return PPCGetTickCount(); }
+static OSTime OSGetTime_(void) {
+    static s64 base;
+    if (!base) base = (s64)(time(NULL) - 946684800) * 60750000 - (s64)PPCGetTickCount();     // epoch 2000
+    return base + (s64)PPCGetTickCount();
+}
+// ---- debug / process -------------------------------------------------------
+// libogc's report path takes the EXI lock without waiting; two threads logging
+// at once can leave it held and silence the log for good, so serialise it.
+void cafe_vlog(const char *pre, const char *f, va_list a) {
+    char b[512]; int n = snprintf(b, sizeof b, "%s", pre);
+    vsnprintf(b + n, sizeof b - n, f, a);
+    PPCIrqState s = PPCIrqLockByMsr(); SYS_Report("%s%s", b, *pre ? "\n" : ""); PPCIrqUnlockByMsr(s);
+}
+void cafe_log(const char *f, ...) { va_list a; va_start(a, f); cafe_vlog("[cafe] ", f, a); va_end(a); }
+static void OSReport_(const char *f, ...) { va_list a; va_start(a, f); cafe_vlog("", f, a); va_end(a); }
+static int __os_snprintf_(char *b, u32 n, const char *f, ...) { va_list a; va_start(a, f); int r = vsnprintf(b, n, f, a); va_end(a); return r; }
+void title_exit(int rc);
+static void OSFatal_(const char *m) {
+    LOG("OSFatal: %s", m);
+    gfx_begin2d(640, 480); gfx_quad(0, 0, 640, 480, 0x301020ff); gfx_text(24, 24, 8, 16, 0xffffffff, "OSFatal\n"); gfx_text(24, 56, 8, 16, 0xffffffff, m); video_present(true);
+    KThreadSleepMs(8000); title_exit(-1);
+}
+static BOOL no(void) { return FALSE; }
+static BOOL yes(void) { return TRUE; }
+static int zero(void) { return 0; }
+static u64 title_id(void) { return 0x000500004D155555ull; }
+static int neg(void) { return -1; }
+static u32 OSEffectiveToPhysical_(u32 a) { return a & 0x3fffffff; }
+static void *g_set(void *d, int v, u32 n) { vm_discard(d, n); return memset(d, v, n); }
+static void *g_move(void *d, const void *s, u32 n) { if ((u32)d + n <= (u32)s || (u32)s + n <= (u32)d) vm_discard(d, n); return memmove(d, s, n); }
+static void *OSBlockMove_(void *d, const void *s, u32 n, BOOL f) { g_move(d, s, n); if (f) DCFlushRange(d, n); return d; }
+static void *OSBlockSet_(void *d, u8 v, u32 n) { return g_set(d, v, n); }
+static void OSMemoryBarrier_(void) { __asm__ volatile("sync"); }
+
+// ---- atomics ---------------------------------------------------------------
+static BOOL casex(volatile u32 *p, u32 c, u32 v, u32 *old) {
+    PPCIrqState s = PPCIrqLockByMsr(); u32 o = *p; if (o == c) *p = v; PPCIrqUnlockByMsr(s); if (old) *old = o; return o == c;
+}
+static BOOL cas(volatile u32 *p, u32 c, u32 v) { return casex(p, c, v, NULL); }
+static u32 swp(volatile u32 *p, u32 v) { PPCIrqState s = PPCIrqLockByMsr(); u32 o = *p; *p = v; PPCIrqUnlockByMsr(s); return o; }
+static s32 add(volatile s32 *p, s32 v) { PPCIrqState s = PPCIrqLockByMsr(); s32 o = *p; *p = o + v; PPCIrqUnlockByMsr(s); return o; }
+
+// ---- dynload ---------------------------------------------------------------
+// Libraries that exist only as names; exports resolve through the HLE table.
+static const char *const s_libs[] = { "coreinit", "gx2", "vpad", "padscore", "proc_ui", "sndcore2", "sysapp", "nsysnet", "nn_act", "avm", "dmae" };
+static OSDynLoad_Error OSDynLoad_Acquire_(const char *n, OSDynLoad_Module *m) {
+    for (u32 i = 0; i < sizeof s_libs / sizeof *s_libs; i++) { u32 l = strlen(s_libs[i]); if (!strncmp(n, s_libs[i], l) && (!n[l] || n[l] == '.')) { *m = (OSDynLoad_Module)(i + 1); return 0; } }
+    LOG("OSDynLoad_Acquire(%s): not available", n); *m = NULL; return (OSDynLoad_Error)0xfffffffa;
+}
+static OSDynLoad_Error OSDynLoad_FindExport_(OSDynLoad_Module m, OSDynLoad_ExportType t, const char *n, void **o) {
+    *o = hle_find(n); if (*o) return 0;
+    LOG("OSDynLoad_FindExport(%s): missing", n); return (OSDynLoad_Error)0xbad10001;
+}
+static void *s_dla, *s_dlf;
+static OSDynLoad_Error OSDynLoad_SetAllocator_(void *a, void *f) { s_dla = a; s_dlf = f; return 0; }
+static OSDynLoad_Error OSDynLoad_GetAllocator_(void **a, void **f) { *a = s_dla; *f = s_dlf; return 0; }
+
+// ---- settings --------------------------------------------------------------
+static UCError UCReadSysConfig_(UCHandle h, uint32_t n, UCSysConfig *s) {
+    for (u32 i = 0; i < n; i++) {
+        s[i].error = 0;
+        if (s[i].data) memset(s[i].data, 0, s[i].dataSize);
+        if (strstr(s[i].name, "language") && s[i].data && s[i].dataSize == 4) *(u32 *)s[i].data = 1;    // English
+    }
+    return 0;
+}
+static MCPError MCP_GetSysProdSettings_(int32_t h, MCPSysProdSettings *s) { memset(s, 0, sizeof *s); s->product_area = 2; s->game_region = 2; return 0; }
+static u32 GetMiiName_(int16_t *o) { static const char n[] = "Player"; for (int i = 0; i < 7; i++) o[i] = n[i]; return 0; }
+
+// ---- input -----------------------------------------------------------------
+static u64 s_lastpoll; u32 g_keys;                              // counts changes of the buttons
+static int32_t VPADRead_(VPADChan c, VPADStatus *b, uint32_t n, VPADReadError *err) {
+    static u32 prev;
+    if (c != VPAD_CHAN_0 || !n) { if (err) *err = VPAD_READ_INVALID_CONTROLLER; return 0; }
+    Pad p; input_read(&p); s_lastpoll = PPCGetTickCount();
+    memset(b, 0, sizeof *b);
+    if (p.lx < -.5f) p.hold |= VPAD_STICK_L_EMULATION_LEFT; if (p.lx > .5f) p.hold |= VPAD_STICK_L_EMULATION_RIGHT;
+    if (p.ly < -.5f) p.hold |= VPAD_STICK_L_EMULATION_DOWN; if (p.ly > .5f) p.hold |= VPAD_STICK_L_EMULATION_UP;
+    b->hold = p.hold; b->trigger = p.hold & ~prev; b->release = prev & ~p.hold; g_keys += p.hold != prev; prev = p.hold;
+    b->leftStick.x = p.lx; b->leftStick.y = p.ly; b->rightStick.x = p.rx; b->rightStick.y = p.ry;
+    b->accelerometer.acc.y = -1; b->battery = 0xC0;
+    // Raw digitiser range, bottom-left origin.
+    if (p.touch) { b->tpNormal.touched = 1; b->tpNormal.x = 92 + p.tx * 3883; b->tpNormal.y = 3999 - p.ty * 3730; }
+    else b->tpNormal.validity = VPAD_INVALID_X | VPAD_INVALID_Y;
+    b->tpFiltered1 = b->tpFiltered2 = b->tpNormal;
+    if (err) *err = VPAD_READ_SUCCESS;
+    return 1;
+}
+static void VPADGetTPCalibratedPoint_(VPADChan c, VPADTouchData *o, const VPADTouchData *i) {
+    *o = *i; int x = ((int)i->x - 92) * 1280 / 3883, y = (3999 - (int)i->y) * 720 / 3730;
+    o->x = x < 0 ? 0 : x > 1279 ? 1279 : x; o->y = y < 0 ? 0 : y > 719 ? 719 : y;
+}
+
+// ---- proc_ui ---------------------------------------------------------------
+static bool s_pui;
+static void ProcUIInit_(void) { s_pui = true; }
+static BOOL ProcUIIsRunning_(void) { return s_pui; }
+static void ProcUIShutdown_(void) { s_pui = false; }
+static ProcUIStatus ProcUIProcessMessages_(BOOL block) {
+    // HOME must work even in titles that never read the GamePad.
+    if (PPCGetTickCount() - s_lastpoll > PPCMsToTicks(100)) { Pad p; input_read(&p); s_lastpoll = PPCGetTickCount(); }
+    static u64 t; if (g_quit) { if (!t) t = PPCGetTickCount(); else if (PPCGetTickCount() - t > PPCMsToTicks(3000)) title_exit(0); }   // do not trust titles to leave
+    return g_quit ? PROCUI_STATUS_EXITING : PROCUI_STATUS_IN_FOREGROUND;
+}
+static void SYSLaunchMenu_(void) { g_quit = true; }
+
+// ---- nsysnet: present but offline --------------------------------------------
+static u32 hle_htonl(u32 v) { return v; }
+static u16 hle_htons(u16 v) { return v; }
+
+// ---- what commercial titles add ---------------------------------------------
+static u32 s_iob[128][4], s_fopenmax = 100, s_nullp[4]; static KMutex s_ghs; static int s_errno;
+static void ghs_lock(void) { KMutexLock(&s_ghs); }
+static void ghs_unlock(void) { KMutexUnlock(&s_ghs); }
+static void ghs_errno(int e) { s_errno = e; }
+static void *flock_ptr(void *f) { static u32 l[128]; return &l[((u32)f >> 4) & 127]; }
+static void *ident(void *p) { return p; }
+static void DCZeroRange_(void *p, u32 n) { u32 a = (u32)p & ~31, e = ((u32)p + n + 31) & ~31; g_set((void *)a, 0, e - a); }
+static int ENVGet_(const char *n, char *o, u32 l) { if (o && l) *o = 0; return -1; }
+static void OSTicksToCalendarTime_(OSTime t, OSCalendarTime *c) {
+    time_t s = t / 60750000 + 946684800; struct tm m; gmtime_r(&s, &m); memset(c, 0, sizeof *c);
+    c->tm_sec = m.tm_sec; c->tm_min = m.tm_min; c->tm_hour = m.tm_hour; c->tm_mday = m.tm_mday; c->tm_mon = m.tm_mon; c->tm_year = m.tm_year + 1900; c->tm_wday = m.tm_wday; c->tm_yday = m.tm_yday;
+    c->tm_msec = t % 60750000 / 60750;
+}
+static void OSConsoleWrite_(const char *s, u32 n) { LOG("console: %.*s", (int)n, s); }
+static int bspver(u32 *v) { *v = 0x25100028; return 0; }
+static u32 mplsize(void) { return 0x5a0; }
+
+#define U(n) { #n, (void *)n##_ }
+#define R(n, f) { #n, (void *)(f) }
+const HleSym sym_misc[] = {
+    { "_iob", s_iob }, { "__gh_FOPEN_MAX", &s_fopenmax }, { "__atexit_cleanup", &s_nullp[0] }, { "__cpp_exception_init_ptr", &s_nullp[1] }, { "__cpp_exception_cleanup_ptr", &s_nullp[2] },
+    R(__ghsLock, ghs_lock), R(__ghsUnlock, ghs_unlock), R(__gh_set_errno, ghs_errno), R(__ghs_flock_ptr, flock_ptr), R(__ghs_flock_file, zero), R(__ghs_funlock_file, zero), R(__PPCExit, title_exit),
+    R(memcpy, g_move), R(memmove, g_move), R(memset, g_set), U(DCZeroRange), R(DCFlushRangeNoSync, DCFlushRange), R(ENVGetEnvironmentVariable, ENVGet_), U(OSTicksToCalendarTime), U(OSConsoleWrite),
+    R(bspGetHardwareVersion, bspver), R(OSIsAddressRangeDCValid, yes), R(OSEnforceInorderIO, OSMemoryBarrier_), R(OSDriver_Register, zero), R(KPADGetMplsWorkSize, mplsize), R(IMIsAPDEnabledBySysSettings, zero),
+    R(GetNumOfAccounts__Q2_2nn3actFv, yes), R(GetSlotNo__Q2_2nn3actFv, yes), R(IsSlotOccupied__Q2_2nn3actFUc, yes),
+    R(__ct__Q3_2nn4boss10TaskResultFQ2_2nn6Result, ident), R(__ct__Q3_2nn4boss15NbdlTaskSettingFv, ident), R(__ct__Q3_2nn4boss17PlayReportSettingFv, ident), R(__ct__Q3_2nn4boss4TaskFv, ident),
+    R(__ct__Q3_2nn4boss5TitleFUiQ3_2nn4boss7TitleID, ident), R(__ct__Q3_2nn4boss7TitleIDFUL, ident), R(__dt__Q3_2nn4boss15NbdlTaskSettingFv, zero), R(__dt__Q3_2nn4boss17PlayReportSettingFv, zero),
+    R(__dt__Q3_2nn4boss4TaskFv, zero), R(__dt__Q3_2nn4boss5TitleFv, zero), R(inflate, inflate), R(inflateEnd, inflateEnd), R(inflateInit2_, inflateInit2_),
+
+    U(OSGetSystemInfo), U(OSGetSystemTime), U(OSGetTime), R(OSGetTick, OSGetSystemTime_), U(OSReport), U(__os_snprintf), U(OSFatal), R(exit, title_exit), R(_Exit, title_exit),
+    R(OSIsDebuggerPresent, no), R(OSIsDebuggerInitialized, no), R(OSSavesDone_ReadyToRelease, zero), U(OSEffectiveToPhysical), U(OSBlockMove), U(OSBlockSet), U(OSMemoryBarrier),
+    R(DCFlushRange, DCFlushRange), R(DCStoreRange, DCStoreRange), R(DCInvalidateRange, DCInvalidateRange),
+    R(OSCompareAndSwapAtomicEx, casex), R(OSCompareAndSwapAtomic, cas), R(OSSwapAtomic, swp), R(OSAddAtomic, add),
+    U(OSDynLoad_Acquire), U(OSDynLoad_FindExport), R(OSDynLoad_Release, zero), U(OSDynLoad_SetAllocator), U(OSDynLoad_GetAllocator),
+    R(OSGetTitleID, title_id), R(OSEnableHomeButtonMenu, yes), R(UCOpen, yes), R(UCClose, zero), U(UCReadSysConfig), R(MCP_Open, yes), R(MCP_Close, zero), U(MCP_GetSysProdSettings),
+    R(Initialize__Q2_2nn3actFv, zero), R(Finalize__Q2_2nn3actFv, zero), R(GetMiiName__Q2_2nn3actFPw, GetMiiName_),
+    R(VPADInit, zero), U(VPADRead), U(VPADGetTPCalibratedPoint), R(KPADInit, zero), R(KPADReadEx, zero), R(WPADProbe, neg), R(WPADEnableURCC, zero),
+    U(ProcUIInit), R(ProcUIInitEx, ProcUIInit_), U(ProcUIIsRunning), U(ProcUIShutdown), U(ProcUIProcessMessages), R(ProcUISubProcessMessages, ProcUIProcessMessages_),
+    R(ProcUIDrawDoneRelease, zero), R(ProcUIRegisterCallback, zero), U(SYSLaunchMenu), R(KBDSetup, zero), R(KBDTeardown, zero), R(AVMSetTVScale, yes),
+    { "DMAECopyMem", NULL }, R(DMAEWaitDone, yes),
+    R(ACInitialize, zero), R(ACFinalize, zero), R(ACConnectAsync, zero), R(ACClose, zero), R(socket_lib_init, zero), R(socket_lib_finish, zero), R(socket, neg), R(socketclose, zero),
+    R(setsockopt, neg), R(send, neg), R(sendto, neg), R(recv, neg), R(socketlasterr, zero), R(set_multicast_state, zero), R(htonl, hle_htonl), R(htons, hle_htons), { NULL, NULL }
+};
+static u64 DMAECopyMem_(void *d, const void *s, u32 words, u32 swap) { memcpy(d, s, words * 4); DCFlushRange(d, words * 4); return 1; }
+
+extern const HleSym sym_mem[];
+void *hle_find(const char *name) {
+    static const HleSym *const all[] = { sym_os, sym_mem, sym_fs, sym_gx2, sym_screen, sym_ax, sym_misc };
+    if (g_title.retail) for (const HleSym *s = sym_latte; s->name; s++) if (!strcmp(s->name, name)) return s->addr;
+    if (!strcmp(name, "DMAECopyMem")) return (void *)DMAECopyMem_;
+    for (u32 i = 0; i < sizeof all / sizeof *all; i++) for (const HleSym *s = all[i]; s->name; s++) if (!strcmp(s->name, name)) return s->addr;
+    return NULL;
+}

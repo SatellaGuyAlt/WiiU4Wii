@@ -1,0 +1,1221 @@
+diff --git a/back/src/interp.rs b/back/src/interp.rs
+index 94f471f..fe3787a 100644
+--- a/back/src/interp.rs
++++ b/back/src/interp.rs
+@@ -1,6 +1,7 @@
+ //! The interpreter backend.
+ 
+ pub mod arm;
++pub mod armv5;
+ pub mod thumb;
+ pub mod dispatch;
+ pub mod lut;
+@@ -239,9 +240,8 @@ impl InterpBackend {
+         } else {
+             self.dbg_print();
+             let opcd = self.cpu.read32(self.cpu.read_fetch_pc());
+-            if self.cpu.reg.cond_pass(opcd) {
+-                let func = INTERP_LUT.arm.lookup(opcd);
+-                func.0(&mut self.cpu, opcd)
++            if opcd >> 28 == 15 || self.cpu.reg.cond_pass(opcd) {
++                armv5::exec(&mut self.cpu, opcd)
+             } else {
+                 DispatchRes::CondFailed
+             }
+@@ -281,7 +281,7 @@ impl InterpBackend {
+ 
+ impl Backend for InterpBackend {
+     fn run(&mut self) {
+-        for _step in 0..0x8000_0000usize {
++        loop {
+ 
+             // Take ownership of the bus to deal with any pending tasks
+             {
+@@ -291,6 +291,10 @@ impl Backend for InterpBackend {
+                 self.cpu.irq_input = bus.hlwd.irq.arm_irq_output;
+             }
+ 
++            if self.cpu.p15.wfi {
++                if !self.cpu.irq_input { std::thread::sleep(std::time::Duration::from_micros(20)); self.cpu_cycle += 1; continue; }
++                self.cpu.p15.wfi = false;
++            }
+             // Before each CPU step, check if we need to patch any close code
+             self.hotpatch_check();
+ 
+diff --git a/back/src/interp/armv5.rs b/back/src/interp/armv5.rs
+new file mode 100644
+index 0000000..caaa554
+--- /dev/null
++++ b/back/src/interp/armv5.rs
+@@ -0,0 +1,184 @@
++//! ARMv5TE executor for ARM state: every integer instruction, one decoder.
++//! Replaces the per-opcode table, which only covers what IOS happens to use.
++use ironic_core::cpu::Cpu;
++use ironic_core::cpu::psr::Psr;
++use ironic_core::cpu::reg::CpuMode;
++use ironic_core::cpu::excep::ExceptionType;
++use crate::interp::DispatchRes;
++use DispatchRes::*;
++
++fn rd(c: &Cpu, r: u32) -> u32 { if r == 15 { c.read_exec_pc() } else { c.reg[r] } }
++fn jump(c: &mut Cpu, v: u32, x: bool) -> DispatchRes {
++    if x && v & 1 != 0 { c.reg.cpsr.set_thumb(true); c.write_exec_pc(v & !1); } else { c.write_exec_pc(v & !3); }
++    RetireBranch
++}
++fn shift(v: u32, ty: u32, n: u32, c: bool) -> (u32, bool) { // n already normalised, 0 = unchanged
++    match (ty, n) {
++        (_, 0) => (v, c),
++        (0, 1..=31) => (v << n, v >> (32 - n) & 1 != 0), (0, 32) => (0, v & 1 != 0), (0, _) => (0, false),
++        (1, 1..=31) => (v >> n, v >> (n - 1) & 1 != 0), (1, 32) => (0, v >> 31 != 0), (1, _) => (0, false),
++        (2, 1..=31) => (((v as i32) >> n) as u32, v >> (n - 1) & 1 != 0), (2, _) => (((v as i32) >> 31) as u32, v >> 31 != 0),
++        (_, n) => { let r = v.rotate_right(n & 31); (r, r >> 31 != 0) }
++    }
++}
++fn imm_shift(cpu: &Cpu, op: u32) -> (u32, bool) {
++    let (v, ty, n, c) = (rd(cpu, op & 15), op >> 5 & 3, op >> 7 & 31, cpu.reg.cpsr.c());
++    match (ty, n) { (1, 0) | (2, 0) => shift(v, ty, 32, c), (3, 0) => (v >> 1 | (c as u32) << 31, v & 1 != 0), _ => shift(v, ty, n, c) }
++}
++fn nz(cpu: &mut Cpu, v: u32) { cpu.reg.cpsr.set_n(v >> 31 != 0); cpu.reg.cpsr.set_z(v == 0); }
++
++fn data(cpu: &mut Cpu, op: u32, a: u32, b: u32, sc: bool) -> DispatchRes {
++    let (code, s, d) = (op >> 21 & 15, op >> 20 & 1 != 0, op >> 12 & 15);
++    let ci = cpu.reg.cpsr.c() as u32;
++    let add = |x: u32, y: u32, c: u32| { let w = x as u64 + y as u64 + c as u64; let r = w as u32; (r, w >> 32 != 0, (!(x ^ y) & (x ^ r)) >> 31 != 0) };
++    let v0 = cpu.reg.cpsr.v();
++    let (r, c, v) = match code {
++        0 | 8 => (a & b, sc, v0), 1 | 9 => (a ^ b, sc, v0),
++        2 | 10 => add(a, !b, 1), 3 => add(b, !a, 1), 4 | 11 => add(a, b, 0), 5 => add(a, b, ci), 6 => add(a, !b, ci), 7 => add(b, !a, ci),
++        12 => (a | b, sc, v0), 13 => (b, sc, v0), 14 => (a & !b, sc, v0), _ => (!b, sc, v0),
++    };
++    if s && d == 15 && code >> 2 != 2 { cpu.exception_return(r); return RetireBranch; }
++    if s { nz(cpu, r); cpu.reg.cpsr.set_c(c); cpu.reg.cpsr.set_v(v); }
++    if code >> 2 == 2 { return RetireOk; }
++    if d == 15 { return jump(cpu, r, false); }
++    cpu.reg[d] = r; RetireOk
++}
++fn load(cpu: &mut Cpu, d: u32, v: u32) -> DispatchRes { if d == 15 { jump(cpu, v, true) } else { cpu.reg[d] = v; RetireOk } }
++fn address(cpu: &Cpu, op: u32, off: u32) -> (u32, u32) {
++    let b = rd(cpu, op >> 16 & 15);
++    let m = if op >> 23 & 1 != 0 { b.wrapping_add(off) } else { b.wrapping_sub(off) };
++    (if op >> 24 & 1 != 0 { m } else { b }, m)
++}
++fn block(cpu: &mut Cpu, op: u32) -> DispatchRes {
++    let (p, u, s, w, l, n) = (op >> 24 & 1, op >> 23 & 1, op >> 22 & 1 != 0, op >> 21 & 1 != 0, op >> 20 & 1 != 0, op >> 16 & 15);
++    let (list, base) = (op & 0xffff, rd(cpu, n)); let len = list.count_ones() * 4;
++    let end = if u == 1 { base.wrapping_add(len) } else { base.wrapping_sub(len) };
++    let mut at = if u == 1 { base } else { end }; if p == u { at = at.wrapping_add(4); }
++    let mode = cpu.reg.cpsr.mode(); let user = s && !(l && list >> 15 != 0) && mode != CpuMode::Usr && mode != CpuMode::Sys;
++    if user { cpu.reg.swap_bank(mode, CpuMode::Usr); }
++    let mut pc = None;
++    if l && w && !user { cpu.reg[n] = end; }                 // a loaded base register wins
++    for r in 0..16 {
++        if list >> r & 1 == 0 { continue; }
++        if l { let v = cpu.read32(at & !3); if r == 15 { pc = Some(v); } else { cpu.reg[r] = v; } }
++        else { let v = if r == 15 { cpu.read_exec_pc().wrapping_add(4) } else if r == n { base } else { cpu.reg[r] }; cpu.write32(at & !3, v); }
++        at = at.wrapping_add(4);
++    }
++    if user { cpu.reg.swap_bank(CpuMode::Usr, mode); }
++    if w && (!l || user) { cpu.reg[n] = end; }
++    match pc { Some(v) if s => { cpu.exception_return(v); RetireBranch } Some(v) => jump(cpu, v, true), None => RetireOk }
++}
++fn multiply(cpu: &mut Cpu, op: u32) -> DispatchRes {
++    let (m, s, hi, lo) = (cpu.reg[op & 15], cpu.reg[op >> 8 & 15], op >> 16 & 15, op >> 12 & 15); let f = op >> 20 & 1 != 0;
++    if op >> 23 & 1 == 0 {
++        let r = m.wrapping_mul(s).wrapping_add(if op >> 21 & 1 != 0 { cpu.reg[lo] } else { 0 }); cpu.reg[hi] = r; if f { nz(cpu, r); }
++    } else {
++        let mut r = if op >> 22 & 1 != 0 { (m as i32 as i64 * s as i32 as i64) as u64 } else { m as u64 * s as u64 };
++        if op >> 21 & 1 != 0 { r = r.wrapping_add((cpu.reg[hi] as u64) << 32 | cpu.reg[lo] as u64); }
++        cpu.reg[lo] = r as u32; cpu.reg[hi] = (r >> 32) as u32; if f { cpu.reg.cpsr.set_n(r >> 63 != 0); cpu.reg.cpsr.set_z(r == 0); }
++    }
++    RetireOk
++}
++fn dsp(cpu: &mut Cpu, op: u32) -> DispatchRes { // halfword multiplies
++    let h = |v: u32, t: u32| (v >> (16 * t)) as i16 as i64;
++    let (m, s, d, n) = (cpu.reg[op & 15], cpu.reg[op >> 8 & 15], op >> 16 & 15, op >> 12 & 15); let (x, y) = (op >> 5 & 1, op >> 6 & 1);
++    let acc = |c: &mut Cpu, r: i64, a: i64| { let t = r + a; if t != t as i32 as i64 { c.reg.cpsr.0 |= 1 << 27; } t as u32 };
++    match op >> 21 & 3 {
++        0 => { let a = cpu.reg[n] as i32 as i64; cpu.reg[d] = acc(cpu, h(m, x) * h(s, y), a); }
++        1 => { let r = m as i32 as i64 * h(s, y) >> 16; if x == 0 { let a = cpu.reg[n] as i32 as i64; cpu.reg[d] = acc(cpu, r, a); } else { cpu.reg[d] = r as u32; } }
++        2 => { let r = (((cpu.reg[d] as u64) << 32 | cpu.reg[n] as u64) as i64).wrapping_add(h(m, x) * h(s, y)); cpu.reg[n] = r as u32; cpu.reg[d] = (r >> 32) as u32; }
++        _ => cpu.reg[d] = (h(m, x) * h(s, y)) as u32,
++    }
++    RetireOk
++}
++pub fn exec(cpu: &mut Cpu, op: u32) -> DispatchRes {
++    if op >> 28 == 15 {
++        if op >> 25 & 7 == 5 { // BLX immediate
++            let pc = cpu.read_exec_pc(); cpu.reg[14u32] = pc - 4;
++            return jump(cpu, pc.wrapping_add(((op << 8) as i32 >> 6) as u32 | (op >> 23 & 2)) | 1, true);
++        }
++        if op & 0x0d70_f000 == 0x0550_f000 { return RetireOk; } // PLD
++        return Exception(ExceptionType::Undef(op));
++    }
++    match op >> 25 & 7 {
++        0 if op & 0x90 == 0x90 => {
++            if op & 0x60 == 0 {
++                if op >> 24 & 1 == 0 { return multiply(cpu, op); }
++                let a = cpu.reg[op >> 16 & 15]; let new = cpu.reg[op & 15]; // SWP/SWPB
++                let old = if op >> 22 & 1 != 0 { let o = cpu.read8(a) as u32; cpu.write8(a, new); o } else { let o = cpu.read32(a & !3); cpu.write32(a & !3, new); o.rotate_right((a & 3) * 8) };
++                cpu.reg[op >> 12 & 15] = old; return RetireOk;
++            }
++            let off = if op >> 22 & 1 != 0 { op >> 4 & 0xf0 | op & 15 } else { cpu.reg[op & 15] };
++            let (a, wb) = address(cpu, op, off); let (n, d) = (op >> 16 & 15, op >> 12 & 15);
++            let load_ = op >> 20 & 1 != 0; let keep = op >> 24 & 1 != 0 && op >> 21 & 1 == 0;
++            let st = rd(cpu, d); let st2 = if d < 14 { cpu.reg[d + 1] } else { 0 };
++            if !keep { cpu.reg[n] = wb; }
++            match (load_, op >> 5 & 3) {
++                (true, 1) => cpu.reg[d] = cpu.read16(a & !1) as u32,
++                (true, 2) => cpu.reg[d] = cpu.read8(a) as i8 as u32,
++                (true, _) => cpu.reg[d] = cpu.read16(a & !1) as i16 as u32,
++                (false, 1) => cpu.write16(a & !1, st),
++                (false, 2) => { let (x, y) = (cpu.read32(a), cpu.read32(a + 4)); cpu.reg[d] = x; cpu.reg[d + 1] = y; }
++                (false, _) => { cpu.write32(a, st); cpu.write32(a + 4, st2); }
++            }
++            RetireOk
++        }
++        0 | 1 if op & 0x0190_0000 == 0x0100_0000 => { // miscellaneous space
++            if op >> 25 & 1 != 0 { let v = (op & 255).rotate_right(op >> 7 & 30); return crate::interp::arm::status::do_msr(cpu, v, op >> 22 & 1 != 0, op >> 16 & 15); }
++            if op & 0x90 == 0x80 { return dsp(cpu, op); }
++            let (m, d, n) = (op & 15, op >> 12 & 15, op >> 16 & 15);
++            match (op >> 4 & 15, op >> 21 & 3) {
++                (0, 1) | (0, 3) => { let v = cpu.reg[m]; crate::interp::arm::status::do_msr(cpu, v, op >> 22 & 1 != 0, n) }
++                (0, k) => { let v = if k == 2 { cpu.reg.spsr.read(cpu.reg.cpsr.mode()).0 } else { cpu.reg.cpsr.0 }; cpu.reg[d] = v; RetireOk }
++                (1, 1) => { let v = rd(cpu, m); jump(cpu, v, true) }
++                (3, 1) => { let v = rd(cpu, m); cpu.reg[14u32] = cpu.read_exec_pc() - 4; jump(cpu, v, true) }
++                (1, 3) => { cpu.reg[d] = cpu.reg[m].leading_zeros(); RetireOk }
++                (5, k) => { // saturating
++                    let (a, b) = (cpu.reg[m] as i32, cpu.reg[n] as i32); let mut q = false;
++                    let b = if k >= 2 { let r = b.saturating_mul(2); q |= b.checked_mul(2).is_none(); r } else { b };
++                    let r = if k & 1 == 0 { q |= a.checked_add(b).is_none(); a.saturating_add(b) } else { q |= a.checked_sub(b).is_none(); a.saturating_sub(b) };
++                    if q { cpu.reg.cpsr.0 |= 1 << 27; } cpu.reg[d] = r as u32; RetireOk
++                }
++                _ => Exception(ExceptionType::Undef(op)),
++            }
++        }
++        0 => {
++            let n = op >> 16 & 15;
++            if op >> 4 & 1 != 0 { // register-specified shift: PC reads 4 further on
++                let x = |c: &Cpu, r: u32| if r == 15 { c.read_exec_pc() + 4 } else { c.reg[r] };
++                let (v, k) = (x(cpu, op & 15), cpu.reg[op >> 8 & 15] & 255); let (b, sc) = shift(v, op >> 5 & 3, k, cpu.reg.cpsr.c()); let a = x(cpu, n);
++                return data(cpu, op, a, b, sc);
++            }
++            let (b, sc) = imm_shift(cpu, op); let a = rd(cpu, n); data(cpu, op, a, b, sc)
++        }
++        1 => {
++            let k = op >> 7 & 30; let b = (op & 255).rotate_right(k); let sc = if k != 0 { b >> 31 != 0 } else { cpu.reg.cpsr.c() };
++            let a = rd(cpu, op >> 16 & 15); data(cpu, op, a, b, sc)
++        }
++        2 | 3 => {
++            if op >> 25 & 1 != 0 && op >> 4 & 1 != 0 { return Exception(ExceptionType::Undef(op)); }
++            let off = if op >> 25 & 1 != 0 { imm_shift(cpu, op).0 } else { op & 0xfff };
++            let (a, wb) = address(cpu, op, off); let (n, d) = (op >> 16 & 15, op >> 12 & 15);
++            let st = if d == 15 { cpu.read_exec_pc() + 4 } else { cpu.reg[d] };
++            if op >> 24 & 1 == 0 || op >> 21 & 1 != 0 { cpu.reg[n] = wb; }
++            match (op >> 20 & 1 != 0, op >> 22 & 1 != 0) {
++                (true, true) => { let v = cpu.read8(a) as u32; load(cpu, d, v) }
++                (true, false) => { let v = cpu.read32(a & !3).rotate_right((a & 3) * 8); load(cpu, d, v) }
++                (false, true) => { cpu.write8(a, st); RetireOk }
++                (false, false) => { cpu.write32(a & !3, st); RetireOk }
++            }
++        }
++        4 => block(cpu, op),
++        5 => {
++            let pc = cpu.read_exec_pc(); if op >> 24 & 1 != 0 { cpu.reg[14u32] = pc - 4; }
++            jump(cpu, pc.wrapping_add(((op << 8) as i32 >> 6) as u32), false)
++        }
++        7 if op >> 24 & 1 != 0 => Exception(ExceptionType::Swi),
++        7 if op >> 4 & 1 != 0 && op >> 8 & 15 == 15 => {
++            let b = crate::bits::arm::MoveCoprocBits(op);
++            if op >> 20 & 1 != 0 { crate::interp::arm::coproc::mrc(cpu, b) } else { crate::interp::arm::coproc::mcr(cpu, b) }
++        }
++        _ => Exception(ExceptionType::Undef(op)),
++    }
++}
++#[allow(dead_code)] fn _psr(_: Psr) {}
+diff --git a/back/src/lib.rs b/back/src/lib.rs
+index 4412c2e..e986d75 100644
+--- a/back/src/lib.rs
++++ b/back/src/lib.rs
+@@ -1,6 +1,6 @@
+ 
+ // For evaluating lookup tables at compile-time.
+-#![feature(const_mut_refs)]
++
+ 
+ pub mod back;
+ pub mod bits;
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index 70181d0..92092eb 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -10,4 +10,5 @@ edition = "2018"
+ cbc = { version = "0.1.2", features = ["block-padding", "std"] }
+ aes = "0.8.1"
+ csv = "1.1.3"
++libc = "0.2"
+ pretty-hex = "0.2.1"
+diff --git a/core/src/bridge.rs b/core/src/bridge.rs
+new file mode 100644
+index 0000000..ad94b72
+--- /dev/null
++++ b/core/src/bridge.rs
+@@ -0,0 +1,37 @@
++//! Bridge to a PowerPC-side emulator (a patched Dolphin).
++//!
++//! WII_BRIDGE=<dir> maps two files both processes share: `ram` (Dolphin's guest
++//! RAM: 32M window for MEM1, 256K locked cache, 64M MEM2) and `ctl`, a page of
++//! host-endian words with the IPC mailbox and Broadway's reset state.
++use std::fs::OpenOptions;
++use std::os::unix::io::AsRawFd;
++use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
++use std::sync::OnceLock;
++
++pub const PPCMSG: usize = 0; pub const FLAGS: usize = 1; pub const ARMMSG: usize = 2;
++pub const BOOTGEN: usize = 4; pub const PPCRUN: usize = 5; pub const CODE: usize = 8; pub const READY: usize = 24;
++pub const X1: u32 = 1; pub const Y2: u32 = 2; pub const Y1: u32 = 4; pub const X2: u32 = 8;
++pub const MEM1_OFF: usize = 0; pub const MEM2_OFF: usize = 0x0204_0000;
++
++pub struct Bridge { ctl: usize, pub dir: String }
++static B: OnceLock<Option<Bridge>> = OnceLock::new();
++
++pub fn map(path: &str, off: usize, len: usize) -> &'static mut [u8] {
++    let f = OpenOptions::new().read(true).write(true).create(true).open(path).expect(path);
++    if f.metadata().unwrap().len() < (off + len) as u64 { f.set_len((off + len) as u64).unwrap(); }
++    unsafe {
++        let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), off as i64);
++        assert!(p != libc::MAP_FAILED, "mmap {}", path);
++        std::slice::from_raw_parts_mut(p as *mut u8, len)
++    }
++}
++pub fn get() -> Option<&'static Bridge> {
++    B.get_or_init(|| std::env::var("WII_BRIDGE").ok().map(|dir| {
++        Bridge { ctl: map(&format!("{}/ctl", dir), 0, 4096).as_ptr() as usize, dir }
++    })).as_ref()
++}
++impl Bridge {
++    pub fn reg(&self, i: usize) -> &AtomicU32 { unsafe { &*((self.ctl + i * 4) as *const AtomicU32) } }
++    pub fn rd(&self, i: usize) -> u32 { self.reg(i).load(SeqCst) }
++    pub fn wr(&self, i: usize, v: u32) { self.reg(i).store(v, SeqCst) }
++}
+diff --git a/core/src/bus.rs b/core/src/bus.rs
+index f465522..78e1f08 100644
+--- a/core/src/bus.rs
++++ b/core/src/bus.rs
+@@ -52,8 +52,8 @@ impl Bus {
+             mrom: BigEndianMemory::new(0x0000_2000, Some("./boot0.bin")),
+             sram0: BigEndianMemory::new(0x0001_0000, None),
+             sram1: BigEndianMemory::new(0x0001_0000, None),
+-            mem1: BigEndianMemory::new(0x0180_0000, None),
+-            mem2: BigEndianMemory::new(0x0400_0000, None),
++            mem1: BigEndianMemory::shared(crate::bridge::MEM1_OFF, 0x0180_0000),
++            mem2: BigEndianMemory::shared(crate::bridge::MEM2_OFF, 0x0400_0000),
+ 
+             hlwd: Hollywood::new(),
+             nand: NandInterface::new("./nand.bin"),
+@@ -62,7 +62,7 @@ impl Bus {
+             ehci: EhcInterface::new(),
+             ohci0: OhcInterface { idx: 0, ..Default::default() },
+             ohci1: OhcInterface { idx: 1, ..Default::default() },
+-            sd0: SDInterface::default(),
++            sd0: SDInterface::new(),
+             sd1: WLANInterface::default(),
+ 
+             rom_disabled: false,
+diff --git a/core/src/bus/decode.rs b/core/src/bus/decode.rs
+index 0782f0d..5a45227 100644
+--- a/core/src/bus/decode.rs
++++ b/core/src/bus/decode.rs
+@@ -24,7 +24,7 @@ macro_rules! decl_io_handle {
+ // These are declarations of all the constant DeviceHandle structures whose 
+ // parameters (base address, size, etc.) will never change during runtime.
+ 
+-decl_mem_handle!(MEM1_HANDLE, Mem1, 0x017f_ffff);
++decl_mem_handle!(MEM1_HANDLE, Mem1, 0x01ff_ffff); // 24 MB is not a power of two: 017fffff dropped bit 23
+ decl_mem_handle!(MEM2_HANDLE, Mem2, 0x03ff_ffff);
+ 
+ decl_io_handle!(NAND_HANDLE, Nand,  0x0000_001f);
+diff --git a/core/src/bus/mmio.rs b/core/src/bus/mmio.rs
+index 1d845bd..64d68e3 100644
+--- a/core/src/bus/mmio.rs
++++ b/core/src/bus/mmio.rs
+@@ -66,10 +66,11 @@ impl Bus {
+         // If the device returned some task, schedule it
+         if task.is_some() {
+             let t = task.unwrap();
+-            let c = match t {
++            let c = match &t {
+                 BusTask::Nand(_) => 0,
+                 BusTask::Aes(_) => 0,
+                 BusTask::Sha(_) => 0,
++                BusTask::Sd | BusTask::SdBlock(_) => 0,
+ 
+                 BusTask::Mi{..} => 0,
+                 BusTask::SetRomDisabled(_) => 0,
+@@ -85,6 +86,7 @@ impl Bus {
+     /// Emulate a slice of work on the system bus.
+     pub fn step(&mut self, cpu_cycle: usize) {
+         self.handle_step_hlwd(cpu_cycle);
++        self.step_ehci();
+         if !self.tasks.is_empty() {
+             self.drain_tasks();
+         }
+@@ -101,6 +103,8 @@ impl Bus {
+                     BusTask::Nand(x) => self.handle_task_nand(x),
+                     BusTask::Aes(x) => self.handle_task_aes(x),
+                     BusTask::Sha(x) => self.handle_task_sha(x),
++                    BusTask::Sd => self.handle_task_sd(),
++                    BusTask::SdBlock(d) => self.handle_task_sdblock(d),
+                     BusTask::Mi{kind, data} => self.handle_task_mi(kind, data),
+                     BusTask::SetRomDisabled(x) => self.rom_disabled = x,
+                     BusTask::SetMirrorEnabled(x) => self.mirror_enabled = x,
+diff --git a/core/src/bus/task.rs b/core/src/bus/task.rs
+index 35f63cf..fe776bf 100644
+--- a/core/src/bus/task.rs
++++ b/core/src/bus/task.rs
+@@ -13,6 +13,10 @@ pub enum BusTask {
+     /// A SHA interface command.
+     Sha(u32),
+ 
++    /// Move data for the SD host controller
++    Sd,
++    SdBlock(Vec<u8>),
++
+     /// Change the state of the boot ROM mapping
+     SetRomDisabled(bool),
+     /// Change the state of the SRAM mappings
+diff --git a/core/src/cpu/alu.rs b/core/src/cpu/alu.rs
+index ff38274..3ef541f 100644
+--- a/core/src/cpu/alu.rs
++++ b/core/src/cpu/alu.rs
+@@ -51,7 +51,7 @@ pub fn lsl(rm: u32, simm: u32, c_in: bool) -> (u32, bool) {
+         (rm, c_in) 
+     } else if simm < 32 {
+         let res = rm << simm;
+-        let c_out = (1 << (32 - simm) & res) != 0;
++        let c_out = (rm >> (32 - simm) & 1) != 0;
+         (res, c_out)
+     } else if simm == 32 {
+         (0, (rm & 1) != 0)
+@@ -66,7 +66,7 @@ pub fn lsr_imm(rm: u32, simm: u32, _c_in: bool) -> (u32, bool) {
+         (0, (rm & 0x8000_0000) != 0)
+     } else {
+         let res = rm >> simm;
+-        let c_out = (1 << (simm - 1) & res) != 0;
++        let c_out = (rm >> (simm - 1) & 1) != 0;
+         (res, c_out)
+     }
+ }
+@@ -76,7 +76,7 @@ pub fn lsr_reg(rm: u32, simm: u32, c_in: bool) -> (u32, bool) {
+         (rm, c_in)
+     } else if simm < 32 {
+         let res = rm >> simm;
+-        let c_out = (1 << (simm - 1) & res) != 0;
++        let c_out = (rm >> (simm - 1) & 1) != 0;
+         (res, c_out)
+     } else if simm == 32 {
+         (0, (rm & 0x8000_0000) != 0)
+@@ -95,7 +95,7 @@ pub fn asr_imm(rm: u32, simm: u32, _c_in: bool) -> (u32, bool) {
+         }
+     } else {
+         let res = ((rm as i32) >> simm) as u32;
+-        let c_out = (1 << (simm - 1) & res) != 0;
++        let c_out = (rm >> (simm - 1) & 1) != 0;
+         (res, c_out)
+     }
+ }
+@@ -105,7 +105,7 @@ pub fn asr_reg(rm: u32, simm: u32, c_in: bool) -> (u32, bool) {
+         (rm, c_in)
+     } else if simm < 32 {
+         let res = ((rm as i32) >> simm) as u32;
+-        let c_out = (1 << (simm - 1) & res) != 0;
++        let c_out = (rm >> (simm - 1) & 1) != 0;
+         (res, c_out)
+     } else {
+         if (rm & 0x8000_0000) == 0 {
+@@ -122,7 +122,7 @@ pub fn ror_imm(rm: u32, simm: u32, c_in: bool) -> (u32, bool) {
+         (res, (rm & 1) != 0)
+     } else {
+         let res = rm.rotate_right(simm);
+-        let c_out = (1 << (simm - 1) & res) != 0;
++        let c_out = (rm >> (simm - 1) & 1) != 0;
+         (res, c_out)
+     }
+ }
+diff --git a/core/src/cpu/coproc.rs b/core/src/cpu/coproc.rs
+index 992b9a2..6354273 100644
+--- a/core/src/cpu/coproc.rs
++++ b/core/src/cpu/coproc.rs
+@@ -100,6 +100,8 @@ pub struct SystemControl {
+     pub c5_ifsr: u32,
+     /// Fault address register (data)
+     pub c6_dfar: u32,
++    /// Sleeping until an interrupt line is asserted
++    pub wfi: bool,
+ }
+ impl SystemControl {
+     pub fn new() -> Self {
+@@ -109,7 +111,7 @@ impl SystemControl {
+             c3_dacr: DACRegister(0),
+             c5_dfsr: 0,
+             c5_ifsr: 0,
+-            c6_dfar: 0,
++            c6_dfar: 0, wfi: false,
+         }
+     }
+ 
+@@ -129,6 +131,8 @@ impl SystemControl {
+     pub fn read(&self, reg: u32, crm: u32, opcd2: u32) -> u32 {
+         use SystemControlReg::*;
+         match SystemControlReg::from(reg) {
++            PageControl => self.c2_ttbr0, AccessControl => self.c3_dacr.0,
++            FaultStatus => if opcd2 == 0 { self.c5_dfsr } else { self.c5_ifsr }, FaultAddress => self.c6_dfar,
+             Control => match (crm, opcd2) {
+                 (0, 0) => self.c1_ctrl.0,
+                 _ => panic!("Unimpl p15 read {:?} crm={} opcd2={}", 
+@@ -175,6 +179,7 @@ impl SystemControl {
+             },
+ 
+             CacheControl => match (crm, opcd2) {
++                (0, 4) => self.wfi = true, // Wait for interrupt
+                 (5, 0) => {}, // Invalidate entire icache
+                 (6, 0) => {}, // Invalidate entire dcache
+                 (6, 1) => {}, // Invalidate dcache line
+diff --git a/core/src/cpu/excep.rs b/core/src/cpu/excep.rs
+index 08c5b17..539a7ff 100644
+--- a/core/src/cpu/excep.rs
++++ b/core/src/cpu/excep.rs
+@@ -86,7 +86,7 @@ impl Cpu {
+ 
+ 
+         match e {
+-            ExceptionType::Undef(opcd) => ios::resolve_syscall(self, opcd),
++            ExceptionType::Undef(opcd) => if crate::bridge::get().is_some() { println!("undefined instruction {:08x} at {:08x}", opcd, current_pc) } else { ios::resolve_syscall(self, opcd) },
+             _ => {},
+         }
+ 
+diff --git a/core/src/dev/ehci.rs b/core/src/dev/ehci.rs
+index 05b4565..04de1f3 100644
+--- a/core/src/dev/ehci.rs
++++ b/core/src/dev/ehci.rs
+@@ -1,55 +1,210 @@
+-
++//! EHCI host controller (big-endian registers and descriptors, as Hollywood
++//! wires it) with one high-speed mass-storage stick backed by USB_IMAGE.
++//! Asynchronous schedule only: control and bulk, no hubs or split transactions.
++use std::fs::{File, OpenOptions};
++use std::os::unix::fs::FileExt;
++use crate::bus::*;
+ use crate::bus::prim::*;
+ use crate::bus::mmio::*;
+ use crate::bus::task::*;
+ 
+-/// Representing the SHA interface.
+-pub struct EhcInterface {
+-    pub unk_a4: u32,
+-    pub unk_b0: u32,
+-    pub unk_b4: u32,
+-    pub unk_cc: u32,
++const PORTS: usize = 4;
++enum Rx { Data(Vec<u8>), Nak, Stall }
++
++/// USB mass storage, bulk-only transport, transparent SCSI.
++#[derive(Default)]
++struct Stick {
++    img: Option<File>, blocks: u32, addr: u8, new_addr: Option<u8>, configured: bool,
++    ctl: Vec<u8>, tog: [bool; 2], halt: [bool; 2], // [out, in]
++    reply: Vec<u8>, at: usize, csw: Option<[u8; 13]>, wr: Option<(u64, u32)>, tag: u32, sense: u8, attention: bool, bad: bool,
++    fault_every: u32, n: u32,
++}
++impl Stick {
++    fn setup(&mut self, s: &[u8]) -> bool {
++        let (rt, rq, v, idx, len) = (s[0], s[1], s[2] as u16 | (s[3] as u16) << 8, s[4], s[6] as usize | (s[7] as usize) << 8);
++        let mut r: Vec<u8> = vec![];
++        match (rt, rq) {
++            (0x80, 6) => r = match v >> 8 {
++                1 => vec![18, 1, 0, 2, 0, 0, 0, 64, 0x57, 0x05, 0x01, 0x00, 0, 1, 0, 0, 0, 1],
++                2 => vec![9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0, 2, 0, 7, 5, 0x02, 2, 0, 2, 0],
++                _ => return false,
++            },
++            (0, 5) => self.new_addr = Some(v as u8),
++            (0, 9) => { self.configured = v == 1; self.tog = [false; 2]; self.halt = [false; 2]; }
++            (2, 1) => { let i = (idx >> 7) as usize; self.halt[i] = false; self.tog[i] = false; }
++            (0x21, 0xff) => { self.csw = None; self.reply.clear(); self.wr = None; self.bad = false; }
++            (0xa1, 0xfe) => r = vec![0],
++            _ => return false,
++        }
++        r.truncate(len); self.ctl = r; true
++    }
++    fn done(&mut self, st: u8, residue: u32) {
++        let mut c = [0u8; 13]; c[..4].copy_from_slice(b"USBS"); c[4..8].copy_from_slice(&self.tag.to_le_bytes());
++        c[8..12].copy_from_slice(&residue.to_le_bytes()); c[12] = st; self.csw = Some(c);
++    }
++    fn bulk_out(&mut self, d: &[u8]) -> Rx {
++        if self.halt[0] { return Rx::Stall; }
++        if let Some((pos, left)) = self.wr {
++            let n = left.min(d.len() as u32);
++            self.img.as_ref().unwrap().write_all_at(&d[..n as usize], pos).unwrap();
++            if n == left { self.wr = None; self.done(0, 0); } else { self.wr = Some((pos + n as u64, left - n)); }
++            return Rx::Data(vec![]);
++        }
++        if d.len() != 31 || &d[..4] != b"USBC" || self.csw.is_some() || self.bad { self.halt = [true; 2]; self.bad = true; return Rx::Stall; }
++        let le = |o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
++        let c = &d[15..31];
++        let be = |o: usize| u32::from_be_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);
++        self.tag = le(4); let want = le(8);
++        self.n += 1; self.reply.clear(); self.at = 0;
++        let (lba, cnt) = (be(2), (c[7] as u32) << 8 | c[8] as u32);
++        let fault = self.fault_every != 0 && self.n % self.fault_every == 0 && (c[0] == 0x28 || c[0] == 0x2a);
++        if fault { println!("USB injected failure on op {:02x} lba {}", c[0], lba); self.sense = 3; }
++        match c[0] {
++            0x00 => { let f = std::mem::replace(&mut self.attention, false); if f { self.sense = 6; } self.done(f as u8, 0); }
++            0x03 => { let mut r = vec![0u8; 18]; r[0] = 0x70; r[2] = self.sense; r[7] = 10; self.sense = 0; r.truncate(want as usize); self.reply = r; self.done(0, 0); }
++            0x12 => { let mut r = vec![0u8, 0x80, 4, 2, 31, 0, 0, 0]; r.extend(b"ironic  USB stick       1.0 "); r.truncate(want as usize); let l = r.len() as u32; self.reply = r; self.done(0, want - l); }
++            0x25 => { let mut r = (self.blocks - 1).to_be_bytes().to_vec(); r.extend(512u32.to_be_bytes()); self.reply = r; self.done(0, 0); }
++            0x28 | 0x2a if fault || lba as u64 + cnt as u64 > self.blocks as u64 || want != cnt * 512 => { self.halt[(c[0] == 0x28) as usize] = true; self.done(1, want); }
++            0x28 => { let mut b = vec![0u8; want as usize]; self.img.as_ref().unwrap().read_exact_at(&mut b, lba as u64 * 512).unwrap(); self.reply = b; self.done(0, 0); }
++            0x2a => self.wr = Some((lba as u64 * 512, want)),
++            _ => { println!("USB unknown SCSI op {:02x}", c[0]); self.sense = 5; if want != 0 { self.halt[1] = true; } self.done(1, want); }
++        }
++        Rx::Data(vec![])
++    }
++    fn bulk_in(&mut self) -> Rx {
++        if self.halt[1] { return Rx::Stall; }
++        if self.at < self.reply.len() {
++            let e = (self.at + 512).min(self.reply.len()); let r = self.reply[self.at..e].to_vec(); self.at = e; return Rx::Data(r);
++        }
++        if self.wr.is_some() { return Rx::Nak; }
++        match self.csw.take() { Some(c) => { self.reply.clear(); self.at = 0; Rx::Data(c.to_vec()) } None => Rx::Nak }
++    }
+ }
++
++#[derive(Default)]
++pub struct EhcInterface { cmd: u32, sts: u32, intr: u32, frame: u32, periodic: u32, async_: u32, cf: u32, port: [u32; PORTS], vend: [u32; 32], stick: Stick, pub xfers: u64, tick: u32 }
+ impl EhcInterface {
+     pub fn new() -> Self {
+-        EhcInterface {
+-            unk_a4: 0,
+-            unk_b0: 0,
+-            unk_b4: 0,
+-            unk_cc: 0,
++        let mut e = EhcInterface::default(); e.sts = 0x1000; e.port = [0x1000; PORTS];
++        if let Ok(p) = std::env::var("USB_IMAGE") {
++            let f = OpenOptions::new().read(true).write(true).open(p).expect("USB_IMAGE");
++            e.stick.blocks = (f.metadata().unwrap().len() / 512) as u32; e.stick.img = Some(f); e.stick.attention = true;
++            e.port[1] = 0x1003; // connected, connect change
+         }
++        e.stick.fault_every = std::env::var("USB_FAULT").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
++        e
+     }
+ }
+-
+ impl MmioDevice for EhcInterface {
+     type Width = u32;
+-
+     fn read(&mut self, off: usize) -> BusPacket {
+-        let val = match off {
+-            0xcc => self.unk_cc,
+-            _ => panic!("Unimplemented EHCI read at offset {:04x}", off),
+-        };
+-        BusPacket::Word(val)
++        BusPacket::Word(match off {
++            0x00 => 0x0100_0010, 0x04 => PORTS as u32 | 0x10, 0x08 => 0,
++            0x10 => self.cmd, 0x14 => self.sts, 0x18 => self.intr, 0x1c => { self.frame = self.frame.wrapping_add(8); self.frame & 0x3fff }
++            0x20 => 0, 0x24 => self.periodic, 0x28 => self.async_, 0x50 => self.cf,
++            0x54..=0x60 => self.port[(off - 0x54) / 4],
++            0x80..=0xfc => self.vend[(off - 0x80) / 4],
++            _ => panic!("EHCI read at {:04x} unimpl", off),
++        })
+     }
+-
+     fn write(&mut self, off: usize, val: u32) -> Option<BusTask> {
+         match off {
+-            0xa4 => self.unk_a4 = val,
+-            0xb0 => self.unk_b0 = val,
+-            0xb4 => self.unk_b4 = val,
+-            0xcc => self.unk_cc = val,
+-            _ => panic!("Unimplemented EHCI write to {:04x}", off),
++            0x10 => {
++                if val & 2 != 0 { let (s, v) = (std::mem::take(&mut self.stick), self.vend); let there = s.img.is_some(); *self = EhcInterface::default(); self.stick = s; self.vend = v; self.stick.addr = 0; self.sts = 0x1000; self.port = [0x1000; PORTS]; if there { self.port[1] = 0x1003; } return None; }
++                if val & 0x40 != 0 { self.sts |= 0x20; }
++                self.cmd = val & !0x42;
++                self.sts = (self.sts & !0x9000) | if val & 1 == 0 { 0x1000 } else { 0 } | if val & 0x21 == 0x21 { 0x8000 } else { 0 };
++            }
++            0x14 => self.sts &= !(val & 0x3f),
++            0x18 => self.intr = val, 0x1c => self.frame = val, 0x20 => {}, 0x24 => self.periodic = val, 0x28 => self.async_ = val, 0x50 => self.cf = val,
++            0x54..=0x60 => {
++                let i = (off - 0x54) / 4; let p = self.port[i];
++                let mut n = (p & !(p & val & 0x2a)) & !0x1100 | val & 0x1100;           // write-1-to-clear changes; reset and power bits
++                if val & 4 == 0 { n &= !4; }                                              // software can only disable
++                if p & 0x100 != 0 && val & 0x100 == 0 && n & 1 != 0 && self.cf & 1 != 0 { n |= 4; self.stick.addr = 0; self.stick.configured = false; } // end of reset: high speed
++                if val & 0x100 != 0 { n &= !4; }
++                self.port[i] = n;
++            }
++            0x80..=0xfc => self.vend[(off - 0x80) / 4] = val,
++            _ => panic!("EHCI write {:08x} at {:04x} unimpl", val, off),
+         }
+         None
+     }
+ }
+-
+-//impl Bus {
+-//    pub fn handle_task_ehci(&mut self, val: u32) {
+-//        let local_ref = self.dev.clone();
+-//        let mut dev = local_ref.write().unwrap();
+-//        let ehci = &mut dev.ehci;
+-//    }
+-//}
+-
+-
++impl Bus {
++    /// One pass over the asynchronous list; called at a low rate.
++    pub fn step_ehci(&mut self) {
++        self.ehci.tick += 1;
++        if self.ehci.tick % 64 != 0 || self.ehci.sts & 0x8000 == 0 { return; }
++        let first = self.ehci.async_ & !31; let mut q = first;
++        for _ in 0..16 {
++            self.ehci_qh(q);
++            q = self.read32(q) & !31;
++            if q == first { break; }
++        }
++    }
++    fn ehci_qh(&mut self, q: u32) {
++        let ep = self.read32(q + 4);
++        let mut tok = self.read32(q + 0x18);
++        if tok & 0x40 != 0 { return; }
++        if tok & 0x80 == 0 { // advance to the next qTD and load the overlay
++            let mut nx = self.read32(q + 0x10);
++            let alt = self.read32(q + 0x14);
++            if tok >> 16 & 0x7fff != 0 && alt & 1 == 0 && self.read32(q + 0xc) != 0 { nx = alt; }
++            if nx & 1 != 0 { return; }
++            let t = self.read32((nx & !31) + 8);
++            if t & 0x80 == 0 { return; }
++            self.write32(q + 0xc, nx & !31);
++            for i in 0..8 { if i != 2 { let v = self.read32((nx & !31) + i * 4); self.write32(q + 0x10 + i * 4, v); } }
++            tok = if ep & 0x4000 != 0 { t } else { (t & 0x7fff_ffff) | (tok & 0x8000_0000) };
++        }
++        let (addr, num, mps) = (ep as u8 & 0x7f, ep >> 8 & 15, (ep >> 16 & 0x7ff) as usize);
++        let pid = tok >> 8 & 3;
++        let mut left = (tok >> 16 & 0x7fff) as usize;
++        let mut pos = ((tok >> 12 & 7) as usize) * 4096 + (self.read32(q + 0x1c) & 0xfff) as usize;
++        let mut st = 0u32; let mut done = false;
++        for _ in 0..64 {
++            let n = left.min(mps); let tog = tok >> 31 != 0;
++            let mut d = vec![0u8; n];
++            if pid != 1 { self.ehci_copy(q, pos, &mut d, false); }
++            let s = &mut self.ehci.stick;
++            let alive = addr == s.addr && s.img.is_some() && self.ehci.port[1] & 4 != 0;
++            let r = if !alive { None } else { Some(match (num, pid) {
++                (0, 2) => { if tog || n != 8 { Rx::Stall } else if s.setup(&d) { Rx::Data(vec![]) } else { Rx::Stall } }
++                (0, 1) => { let k = s.ctl.len().min(mps); let r: Vec<u8> = s.ctl.drain(..k).collect(); if let (true, Some(a)) = (r.is_empty(), s.new_addr.take()) { s.addr = a; } Rx::Data(r) }
++                (0, 0) => Rx::Data(vec![]),
++                (1, 1) if s.configured => { if s.tog[1] != tog { println!("USB bulk-in toggle mismatch"); } let r = s.bulk_in(); if let Rx::Data(_) = r { s.tog[1] = !s.tog[1]; } r }
++                (2, 0) if s.configured => { if s.tog[0] != tog { println!("USB bulk-out toggle mismatch"); } let r = s.bulk_out(&d); if let Rx::Data(_) = r { s.tog[0] = !s.tog[0]; } r }
++                _ => Rx::Stall,
++            }) };
++            match r {
++                None => { st = 0x48; done = true; }           // nothing answered: transaction error
++                Some(Rx::Stall) => { st = 0x40; done = true; }
++                Some(Rx::Nak) => break,
++                Some(Rx::Data(mut r)) => {
++                    let mut m = n;
++                    if pid == 1 { if r.len() > n { st = 0x50; done = true; break; } m = r.len(); self.ehci_copy(q, pos, &mut r, true); }
++                    left -= m; pos += m; tok ^= 0x8000_0000;
++                    if left == 0 || m < mps { done = true; }
++                }
++            }
++            if done { break; }
++        }
++        tok = tok & 0x8000_8f00 | (left as u32) << 16 | ((pos / 4096) as u32).min(4) << 12 | if done { st } else { 0x80 };
++        let b0 = self.read32(q + 0x1c) & !0xfff | (pos as u32 & 0xfff);
++        self.write32(q + 0x1c, b0); self.write32(q + 0x18, tok);
++        if done {
++            let cur = self.read32(q + 0xc); self.write32(cur + 8, tok); self.ehci.xfers += 1;
++            if tok & 0x8000 != 0 { self.ehci.sts |= 1; } if st != 0 { self.ehci.sts |= 2; }
++        }
++    }
++    fn ehci_copy(&mut self, q: u32, mut pos: usize, d: &mut [u8], to_ram: bool) {
++        let mut i = 0;
++        while i < d.len() {
++            let n = (d.len() - i).min(4096 - pos % 4096);
++            let a = (self.read32(q + 0x1c + (pos / 4096) as u32 * 4) & !0xfff) + (pos % 4096) as u32;
++            if to_ram { self.dma_write(a, &d[i..i + n]); } else { self.dma_read(a, &mut d[i..i + n]); }
++            i += n; pos += n;
++        }
++    }
++}
+diff --git a/core/src/dev/hlwd.rs b/core/src/dev/hlwd.rs
+index 20afd58..b20f987 100644
+--- a/core/src/dev/hlwd.rs
++++ b/core/src/dev/hlwd.rs
+@@ -24,12 +24,21 @@ pub struct TimerInterface {
+     pub alarm: u32,
+ 
+     pub cpu_cycle_prev: usize,
++    pub epoch: Option<std::time::Instant>,
+ }
+ impl TimerInterface {
+     /// Timer period (some fraction of the CPU clock).
+     pub const CPU_CLK_DIV: usize = 128;
+ 
+     pub fn step(&mut self, current_cpu_cycle: usize) -> bool {
++        // With a live PowerPC next door, keep wall-clock time (1.898 MHz).
++        if crate::bridge::get().is_some() {
++            if current_cpu_cycle & 15 != 0 { return false; }
++            let t = (self.epoch.get_or_insert_with(std::time::Instant::now).elapsed().as_nanos() as u64 * 1898 / 1_000_000) as u32;
++            let hit = t.wrapping_sub(self.alarm) < t.wrapping_sub(self.timer) && t != self.timer;
++            self.timer = t;
++            return hit;
++        }
+         // Fine as long as bus steps are interleaved with CPU steps I guess?
+         if current_cpu_cycle - self.cpu_cycle_prev >= Self::CPU_CLK_DIV {
+             self.timer += 1;
+@@ -207,7 +216,7 @@ impl Hollywood {
+ 
+             usb_frc_rst: 0,
+             arb: ArbCfgInterface::default(),
+-            resets: 0,
++            resets: 0x0000_0031,
+             clocks: 0,
+             compat: 0,
+             spare0: 0,
+@@ -320,6 +329,15 @@ impl MmioDevice for Hollywood {
+                     }
+                 }
+ 
++                if diff & 0x30 != 0 {
++                    if let Some(b) = crate::bridge::get() {
++                        use crate::bridge::*;
++                        for i in 0..16 { b.wr(CODE + i, self.exi.ppc_bootstrap[i]); }
++                        b.wr(PPCRUN, self.ppc_on as u32);
++                        b.reg(BOOTGEN).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++                    }
++                }
++                if diff & 1 != 0 && val & 1 == 0 && crate::bridge::get().is_some() { println!("HLWD system reset requested"); std::process::exit(0); }
+                 println!("HLWD resets={:08x}", val);
+                 self.resets = val;
+             },
+diff --git a/core/src/dev/hlwd/compat/exi.rs b/core/src/dev/hlwd/compat/exi.rs
+index 137ee3d..853e7e2 100644
+--- a/core/src/dev/hlwd/compat/exi.rs
++++ b/core/src/dev/hlwd/compat/exi.rs
+@@ -125,12 +125,13 @@ pub struct EXIChannel {
+     pub data: u32,
+     /// Channel state
+     pub state: ChannelState,
++    pub line: String,
+ }
+ impl EXIChannel {
+     pub fn new(idx: usize) -> Self {
+         EXIChannel {
+             idx, csr: 0, mar: 0, len: 0, data: 0, ctrl: 0,
+-            state: ChannelState::from_chn(idx, 0, 0),
++            state: ChannelState::from_chn(idx, 0, 0), line: String::new(),
+         }
+     }
+ }
+@@ -146,7 +147,6 @@ impl EXIChannel {
+             0x10 => self.data,
+             _ => panic!("EXI chn{} OOB read at {:08x}", self.idx, off),
+         };
+-        println!("EXI chn{} read {:08x} from offset {:x}", self.idx, res, off);
+         res
+     }
+     pub fn write(&mut self, off: usize, val: u32) {
+@@ -171,7 +171,20 @@ impl EXIChannel {
+         self.state = ChannelState::from_chn(self.idx, self.csr, self.ctrl);
+ 
+         if self.state.transfer {
+-            panic!("EXI transfer unimpl");
++            assert!(self.idx == 1 && !self.state.dma, "EXI transfer unimpl");
++            self.ctrl &= !1;                                   // completes at once
++            self.state.transfer = false;
++            if self.ctrl & 0xc == 0 { self.data = 0; return; }  // plain read (ID): 0 for a USB Gecko
++            self.data = match self.data >> 28 {
++                0x9 => 0x0470_0000,
++                0xb => {
++                    let c = (self.data >> 20) as u8;
++                    if c == b'\n' { println!("ARM| {}", self.line); self.line.clear(); } else if c != b'\r' { self.line.push(c as char); }
++                    0x0400_0000
++                }
++                0xc => 0x0400_0000,
++                _ => 0,
++            };
+         }
+     }
+ }
+diff --git a/core/src/dev/hlwd/gpio.rs b/core/src/dev/hlwd/gpio.rs
+index fb5a295..2a66bf0 100644
+--- a/core/src/dev/hlwd/gpio.rs
++++ b/core/src/dev/hlwd/gpio.rs
+@@ -51,7 +51,7 @@ impl GpioInterface {
+         } else if (diff & 0x0000_000c) != 0 {
+             println!("GPIO Fan/DCDC output {:08x}", diff);
+         } else {
+-            panic!("Unhandled GPIO output diff={:08x}", diff);
++            self.arm.output = val; // LED, sensor bar, AVE lines
+         }
+     }
+ }
+diff --git a/core/src/dev/hlwd/ipc.rs b/core/src/dev/hlwd/ipc.rs
+index b40559c..2d64240 100644
+--- a/core/src/dev/hlwd/ipc.rs
++++ b/core/src/dev/hlwd/ipc.rs
+@@ -87,6 +87,11 @@ impl IpcInterface {
+     }
+     /// Returns true is an ARM IPC interrupt is currently asserted.
+     pub fn assert_arm_irq(&self) -> bool {
++        if let Some(b) = crate::bridge::get() {
++            use crate::bridge::*;
++            let f = b.rd(FLAGS);
++            return (self.state.arm_req_int && f & X1 != 0) || (self.state.arm_ack_int && f & X2 != 0);
++        }
+         (self.state.arm_req_int && self.state.arm_req) || 
+         (self.state.arm_ack_int && self.state.arm_ack)
+     }
+@@ -94,6 +99,15 @@ impl IpcInterface {
+ 
+ impl IpcInterface {
+     pub fn read_handler(&self, off: usize) -> u32 {
++        if let Some(b) = crate::bridge::get() {
++            use crate::bridge::*;
++            let f = b.rd(FLAGS);
++            let bit = |m: u32, o: u32| if f & m != 0 { o } else { 0 };
++            return match off {
++                0x00 => b.rd(PPCMSG), 0x08 => b.rd(ARMMSG), 0x04 => f,
++                _ => bit(Y1, 1) | bit(X2, 2) | bit(X1, 4) | bit(Y2, 8) | (self.state.arm_req_int as u32) << 4 | (self.state.arm_ack_int as u32) << 5,
++            };
++        }
+         match off {
+             0x00 => self.ppc_msg,
+             0x04 => self.state.ppc_ctrl_read(),
+@@ -103,6 +117,20 @@ impl IpcInterface {
+         }
+     }
+     pub fn write_handler(&mut self, off: usize, val: u32) {
++        if let Some(b) = crate::bridge::get() {
++            use crate::bridge::*;
++            use std::sync::atomic::Ordering::SeqCst;
++            match off {
++                0x08 => b.wr(ARMMSG, val),
++                0x0c => {
++                    self.state.arm_req_int = val & 0x10 != 0; self.state.arm_ack_int = val & 0x20 != 0;
++                    b.reg(FLAGS).fetch_and(!(if val & 2 != 0 { X2 } else { 0 } | if val & 4 != 0 { X1 } else { 0 }), SeqCst);
++                    b.reg(FLAGS).fetch_or(if val & 1 != 0 { Y1 } else { 0 } | if val & 8 != 0 { Y2 } else { 0 }, SeqCst);
++                }
++                _ => println!("ARM wrote PPC mailbox side at {:x}", off),
++            }
++            return;
++        }
+         match off {
+             0x00 => {
+                 println!("IPC PPC MSG write {:08x}", val);
+diff --git a/core/src/dev/hlwd/otp.rs b/core/src/dev/hlwd/otp.rs
+index 11262e3..2891529 100644
+--- a/core/src/dev/hlwd/otp.rs
++++ b/core/src/dev/hlwd/otp.rs
+@@ -14,10 +14,8 @@ pub struct OtpInterface {
+ }
+ impl OtpInterface {
+     pub fn new() -> Self {
+-        let mut f = File::open("otp.bin")
+-            .expect("Couldn't initialize OTP memory");
+         let mut otp = OtpInterface { data: [0; 0x80], cmd: 0, out: 0 };
+-        f.read(&mut otp.data).unwrap();
++        if let Ok(mut f) = File::open("otp.bin") { f.read(&mut otp.data).unwrap(); }
+         otp
+     }
+ }
+diff --git a/core/src/dev/sdhc.rs b/core/src/dev/sdhc.rs
+index e935d6b..ebba21d 100644
+--- a/core/src/dev/sdhc.rs
++++ b/core/src/dev/sdhc.rs
+@@ -1,79 +1,146 @@
++//! SD host controller with an SDHC card backed by a raw image (SD_IMAGE).
++//! Only what the host spec defines for SDMA transfers; PIO is not modelled.
++use std::fs::{File, OpenOptions};
++use std::os::unix::fs::FileExt;
++use crate::bus::*;
+ use crate::bus::prim::*;
+ use crate::bus::mmio::*;
+ use crate::bus::task::*;
++use crate::dev::hlwd::irq::*;
+ 
+ #[derive(Default)]
+ pub struct SDInterface {
+-    /// Destination address for DMA.
+-    pub dma_addr: u32,
+-    /// SDHC Block Control Register
+-    pub bcon: u32,
+-    /// SDHC Argument Register
+-    pub arg: u32,
+-    /// SDHC Mode Register
+-    pub mode: u32,
+-    /// SDHC Response Register
+-    pub resp: [u32; 4],
+-    /// SDHC Data Register
+-    pub data: u32,
+-    /// SDHC Status Register 1
+-    pub stat1: u32,
+-    /// SDHC Control Register 1
+-    pub ctrl1: u32,
+-    /// SDHC Control Register 2
+-    pub ctrl2: u32,
+-    /// SDHC Interrupt Status Register
+-    pub intstat: u32,
+-    /// SDHC Interrupt Flag Enable Register
+-    pub inten: u32,
+-    /// SDHC Interrupt Signal Enable Register
+-    pub intsen: u32,
+-    /// SDHC Status Register 2
+-    pub stat2: u32,
+-    /// SDHC Capabilities Register
+-    pub cap: u32,
+-    /// SDHC Maximum Current Capabilities Register 
+-    pub maxcap: u32,
++    dma: u32, blk: u32, arg: u32, mode: u32, resp: [u32; 4],
++    hctl: u32, clk: u32, stat: u32, en: u32, sig: u32,
++    card: Option<File>, sectors: u32, app: bool, selected: bool, ready: u32,
++    // transfer in flight: next byte, bytes left, read?
++    xfer: Option<(u64, u32, bool)>,
++    wide: bool, hs: bool,
++    fault_every: u32, ncmd: u32, pub reads: u64, pub writes: u64,
++}
++impl SDInterface {
++    pub fn new() -> Self {
++        let mut s = SDInterface::default();
++        if let Ok(p) = std::env::var("SD_IMAGE") {
++            let f = OpenOptions::new().read(true).write(true).open(&p).expect("SD_IMAGE");
++            s.sectors = (f.metadata().unwrap().len() / 512 / 1024 * 1024) as u32;
++            s.card = Some(f);
++        }
++        s.fault_every = std::env::var("SD_FAULT").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
++        s
++    }
++    fn raise(&mut self, bits: u32) { self.stat |= bits & (self.en | 0x8000); }
++    fn error(&mut self, e: u32) { self.stat |= (e << 16) & self.en; if self.stat >> 16 != 0 { self.stat |= 0x8000; } }
++    fn r2(&mut self, v: u128) { let v = v >> 8; for i in 0..4 { self.resp[i] = (v >> (32 * i)) as u32; } }
++
++    fn command(&mut self) -> Option<BusTask> {
++        let cmd = (self.mode >> 24) & 0x3f;
++        let data = self.mode & 0x20_0000 != 0;
++        self.ncmd += 1;
++        if self.card.is_none() || self.clk & 4 == 0 || self.hctl & 0x100 == 0 { self.error(1); return None; } // no card, clock or power
++        let app = std::mem::replace(&mut self.app, false);
++        let r1 = 0x900 | if app { 0x20 } else { 0 };
++        self.resp = [r1, 0, 0, 0];
++        let mut busy = false;
++        match (app, cmd) {
++            (_, 0) => { self.selected = false; self.ready = 0; self.wide = false; self.hs = false; }
++            (_, 8) => self.resp[0] = self.arg & 0xfff,
++            (_, 55) => { self.app = true; self.resp[0] = 0x120; }
++            (true, 41) => { // powers up on the third poll, high capacity only if asked for
++                self.ready += 1;
++                self.resp[0] = 0x00ff_8000 | if self.ready > 2 { 0x8000_0000 | (self.arg & 0x4000_0000) } else { 0 };
++            }
++            (true, 6) => self.wide = self.arg & 3 == 2,
++            (_, 2) => self.r2(0x4957_4349_524f_4e49_4310_0000_0001_0195),
++            (_, 3) => self.resp[0] = 0x1234_0500,
++            (_, 9) => {
++                let c = (self.sectors / 1024 - 1) as u128;
++                self.r2(0x400e_0032_5b59_0000_0000_7f80_0a40_4001 | c << 48);
++            }
++            (_, 7) => { self.selected = self.arg >> 16 == 0x1234; busy = true; }
++            (_, 12) => { self.xfer = None; busy = true; }
++            (_, 13) | (_, 16) => {}
++            (false, 6) if data => {
++                if self.arg & 0x8000_0000 != 0 && self.arg & 0xf == 1 { self.hs = true; }
++                let mut st = [0u8; 64]; st[13] = 3; st[16] = if self.arg & 0xf == 1 { 1 } else { 0 };
++                self.raise(1);
++                return Some(BusTask::SdBlock(st.to_vec()));
++            }
++            (_, 17) | (_, 18) | (_, 24) | (_, 25) if data => {
++                if !self.selected { self.error(1); return None; }
++                let n = if self.mode & 2 != 0 { self.blk >> 16 } else { 1 };
++                let len = n * (self.blk & 0xfff);
++                if self.arg as u64 + n as u64 > self.sectors as u64 { self.resp[0] |= 0x8000_0000; self.raise(1); self.error(0x10); return None; }
++                if self.fault_every != 0 && self.ncmd % self.fault_every == 0 { // injected data CRC error
++                    println!("SD  injected CRC error on cmd{} lba {}", cmd, self.arg);
++                    self.raise(1); self.error(0x20); return None;
++                }
++                assert!(self.mode & 1 != 0, "SD: PIO data not modelled");
++                self.xfer = Some((self.arg as u64 * 512, len, cmd < 20));
++                self.raise(1);
++                return Some(BusTask::Sd);
++            }
++            _ => { println!("SD  unknown command {} app={}", cmd, app); self.error(1); return None; }
++        }
++        self.raise(if busy { 3 } else { 1 });
++        None
++    }
+ }
+ impl MmioDevice for SDInterface {
+     type Width = u32;
+     fn read(&mut self, off: usize) -> BusPacket {
+-        let val = match off {
++        BusPacket::Word(match off {
++            0x00 => self.dma, 0x04 => self.blk, 0x08 => self.arg, 0x0c => self.mode,
++            0x10..=0x1c => self.resp[(off - 0x10) / 4],
++            0x24 => (if self.card.is_some() { 0x01ff_0000 } else { 0x0002_0000 }) | (if self.xfer.is_some() { 6 } else { 0 }),
++            0x28 => self.hctl, 0x2c => self.clk,
++            0x30 => self.stat, 0x34 => self.en, 0x38 => self.sig, 0x3c => 0,
++            0x40 => 0x0160_30b0, 0x44 | 0x48 | 0x4c => 0, 0xfc => 0,
+             _ => panic!("SDHC0 read at {:x} unimpl", off),
+-        };
+-        //BusPacket::Word(val)
++        })
+     }
+     fn write(&mut self, off: usize, val: u32) -> Option<BusTask> {
+         match off {
++            0x00 => { self.dma = val; if self.xfer.is_some() { return Some(BusTask::Sd); } } // resumes after a boundary stop
++            0x04 => self.blk = val, 0x08 => self.arg = val,
++            0x0c => { self.mode = val; return self.command(); }
++            0x28 => self.hctl = val,
++            0x2c => {
++                if val >> 24 & 1 != 0 { self.hctl = 0; self.stat = 0; self.en = 0; self.sig = 0; self.clk = 0; self.xfer = None; }
++                else { self.clk = (val & 0x00ff_ffff) | if val & 1 != 0 { 2 } else { 0 }; if val >> 24 & 6 != 0 { self.xfer = None; } }
++            }
++            0x30 => { self.stat &= !(val & 0xffff_7fff); if self.stat >> 16 == 0 { self.stat &= !0x8000; } }
++            0x34 => self.en = val, 0x38 => self.sig = val, 0x3c => {}
+             _ => panic!("SDHC0 write {:08x} at {:x} unimpl", val, off),
+         }
+         None
+     }
+ }
+-
+-#[derive(Default)]
+-pub struct WLANInterface {
+-    pub unk_24: u32,
+-    pub unk_40: u32,
+-    pub unk_fc: u32,
++impl Bus {
++    pub fn handle_task_sdblock(&mut self, d: Vec<u8>) {
++        self.dma_write(self.sd0.dma, &d); self.sd0.raise(2);
++    }
++    pub fn handle_task_sd(&mut self) {
++        let (pos, left, read) = match self.sd0.xfer { Some(x) => x, None => return };
++        // SDMA pauses at every 4K << n address boundary until the address is rewritten.
++        let b = 0x1000u32 << (self.sd0.blk >> 12 & 7);
++        let n = left.min(b - self.sd0.dma % b);
++        let mut buf = vec![0u8; n as usize];
++        if read { self.sd0.card.as_ref().unwrap().read_exact_at(&mut buf, pos).unwrap(); self.dma_write(self.sd0.dma, &buf); self.sd0.reads += n as u64; }
++        else { self.dma_read(self.sd0.dma, &mut buf); self.sd0.card.as_ref().unwrap().write_all_at(&buf, pos).unwrap(); self.sd0.writes += n as u64; }
++        self.sd0.dma += n;
++        if n == left { self.sd0.xfer = None; self.sd0.raise(2); }
++        else { self.sd0.xfer = Some((pos + n as u64, left - n, read)); self.sd0.raise(8); }
++        if self.sd0.stat & self.sd0.sig != 0 { self.hlwd.irq.assert(HollywoodIrq::Sdhc); }
++    }
+ }
+ 
++#[derive(Default)]
++pub struct WLANInterface { pub unk_24: u32 }
+ impl MmioDevice for WLANInterface {
+     type Width = u32;
+     fn read(&mut self, off: usize) -> BusPacket {
+-        let val = match off {
+-            0x24 => self.unk_24,
+-            //0x24 => 0x0001_0000, //self.unk_24,
+-            //0x40 => 0x0040_0000, //self.unk_24,
+-            //0xfc => self.unk_fc,
+-            _ => panic!("SDHC1 read at {:x} unimpl", off),
+-        };
+-        BusPacket::Word(val)
+-    }
+-    fn write(&mut self, off: usize, val: u32) -> Option<BusTask> {
+-        match off {
+-            _ => panic!("SDHC1 write {:08x} at {:x} unimpl", val, off),
+-        }
+-        None
++        BusPacket::Word(match off { 0x24 => self.unk_24, _ => panic!("SDHC1 read at {:x} unimpl", off) })
+     }
++    fn write(&mut self, off: usize, val: u32) -> Option<BusTask> { panic!("SDHC1 write {:08x} at {:x} unimpl", val, off) }
+ }
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 0809645..da9a68e 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod dev;
+ 
+ /// Implementation of an abstract system bus.
+ pub mod bus;
++pub mod bridge;
+ /// Implementation of runtime debugging features.
+ pub mod dbg;
+ 
+diff --git a/core/src/mem.rs b/core/src/mem.rs
+index 5d17c48..35321aa 100644
+--- a/core/src/mem.rs
++++ b/core/src/mem.rs
+@@ -10,27 +10,34 @@ use crate::bus::prim::AccessWidth;
+ /// An abstract, generic memory device.
+ pub struct BigEndianMemory {
+     /// Vector of bytes with the contents of this memory device.
+-    pub data: Vec<u8>,
++    pub data: &'static mut [u8],
+ }
+ impl BigEndianMemory {
+     pub fn new(len: usize, init_fn: Option<&str>) -> Self {
+         let data = if init_fn.is_some() {
+             let filename = init_fn.unwrap();
+-            let mut f = File::open(filename)
+-                .expect("Couldn't initialize BigEndianMemory.");
+-
+             let mut data = vec![0u8; len];
+-            f.read(&mut data).unwrap();
++            match File::open(filename) {
++                Ok(mut f) => { f.read(&mut data).unwrap(); }
++                Err(_) => println!("{} missing, using zeros", filename),
++            }
+             data
+         } else {
+             vec![0u8; len]
+         };
+-        BigEndianMemory { data }
++        BigEndianMemory { data: Vec::leak(data) }
++    }
++    /// Memory shared with another emulator.
++    pub fn shared(off: usize, len: usize) -> Self {
++        match crate::bridge::get() {
++            Some(b) => BigEndianMemory { data: crate::bridge::map(&format!("{}/ram", b.dir), off, len) },
++            None => Self::new(len, None),
++        }
+     }
+ 
+     pub fn dump(&self, filename: &str) {
+         let mut f = File::create(filename).expect("Couldn't create file");
+-        let res = f.write(self.data.as_slice());
++        let res = f.write(&self.data);
+         println!("Dumped memory to {} ({:?})", filename, res);
+     }
+ }
+diff --git a/tui/src/main.rs b/tui/src/main.rs
+index 482c9ba..a0f874f 100644
+--- a/tui/src/main.rs
++++ b/tui/src/main.rs
+@@ -53,13 +53,26 @@ fn main() {
+         BackendType::Interpreter => {
+             Builder::new().name("EmuThread".to_owned()).spawn(move || {
+                 let mut back = InterpBackend::new(emu_bus);
++                // Start a BootMii-style armboot.bin directly: copy it to MEM2 and enter its ELF loader.
++                if let Some(p) = std::env::args().nth(2) {
++                    let img = std::fs::read(&p).expect("armboot.bin");
++                    let hdr = u32::from_be_bytes([img[0], img[1], img[2], img[3]]);
++                    // Give Dolphin time to finish building its memory map.
++                    if let Some(b) = ironic_core::bridge::get() {
++                        while b.rd(ironic_core::bridge::READY) == 0 { std::thread::sleep(std::time::Duration::from_millis(10)); }
++                    }
++                    back.bus.write().unwrap().dma_write(0x1100_0000, &img);
++                    back.cpu.write_exec_pc(0x1100_0000 + hdr);
++                    back.boot_status = BootStatus::UserKernel;
++                }
+                 back.run();
+             }).unwrap()
+         },
+         _ => panic!("unimplemented backend"),
+     };
+ 
+-    // Fork off the PPC HLE thread
++    // Fork off the PPC HLE thread (not needed when a real PowerPC side is attached)
++    if ironic_core::bridge::get().is_some() { emu_thread.join().unwrap(); return; }
+     let ppc_bus = bus.clone();
+     let ppc_thread = Builder::new().name("IpcThread".to_owned()).spawn(move || {
+         let mut back = PpcBackend::new(ppc_bus);

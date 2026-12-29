@@ -1,0 +1,11 @@
+build/
+build-arm/
+build-debug/
+*.o
+*.d
+*.elf
+*.rpx
+*.dol
+*.zip
+*.raw
+armboot*.bin

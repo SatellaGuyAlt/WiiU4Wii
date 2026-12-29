@@ -1,0 +1,174 @@
+diff --git a/Source/Core/Common/MemArenaUnix.cpp b/Source/Core/Common/MemArenaUnix.cpp
+index 26a123c..4108fd4 100644
+--- a/Source/Core/Common/MemArenaUnix.cpp
++++ b/Source/Core/Common/MemArenaUnix.cpp
+@@ -28,6 +28,14 @@ MemArena::~MemArena() = default;
+ 
+ void MemArena::GrabSHMSegment(size_t size, std::string_view base_name)
+ {
++  // Starlet bridge: back guest RAM with a file another emulator can map.
++  if (const char* dir = getenv("WII_BRIDGE"))
++  {
++    m_shm_fd = open(fmt::format("{}/ram", dir).c_str(), O_RDWR | O_CREAT, 0600);
++    if (m_shm_fd == -1 || ftruncate(m_shm_fd, size) < 0)
++      ERROR_LOG_FMT(MEMMAP, "bridge RAM file failed: {}", strerror(errno));
++    return;
++  }
+   const std::string file_name = fmt::format("/{}.{}", base_name, getpid());
+   m_shm_fd = shm_open(file_name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+   if (m_shm_fd == -1)
+diff --git a/Source/Core/Core/HW/WII_IPC.cpp b/Source/Core/Core/HW/WII_IPC.cpp
+index c99c8af..e39552e 100644
+--- a/Source/Core/Core/HW/WII_IPC.cpp
++++ b/Source/Core/Core/HW/WII_IPC.cpp
+@@ -14,6 +14,15 @@
+ #include "Core/IOS/IOS.h"
+ #include "Core/System.h"
+ 
++#include <cstdlib>
++#include <string>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include "Core/HW/Memmap.h"
++#include "Core/HW/SystemTimers.h"
++#include "Core/PowerPC/PowerPC.h"
++
+ // This is the intercommunication between ARM and PPC. Currently only PPC actually uses it, because
+ // of the IOS HLE
+ // How IOS uses IPC:
+@@ -115,6 +124,58 @@ void WiiIPC::Init()
+   InitState();
+   m_event_type_update_interrupts =
+       m_system.GetCoreTiming().RegisterEvent("IPCInterrupt", UpdateInterruptsCallback);
++  BridgeInit();
++}
++
++// ---- Starlet bridge -------------------------------------------------------
++// With WII_BRIDGE=<dir> set, IOS HLE is out of the picture: the IPC registers
++// live in <dir>/ctl (u32 host-endian words) and are also mapped by an ARM
++// emulator, which decides when Broadway leaves reset and with what boot code.
++namespace
++{
++enum : u32 { B_PPCMSG, B_FLAGS, B_ARMMSG, B_PPCIE, B_BOOTGEN, B_PPCRUN, B_CODE = 8, B_READY = 24 };
++constexpr u32 F_X1 = 1, F_Y2 = 2, F_Y1 = 4, F_X2 = 8;
++}
++void WiiIPC::BridgeInit()
++{
++  const char* dir = getenv("WII_BRIDGE");
++  if (!dir)
++    return;
++  const int fd = open((std::string(dir) + "/ctl").c_str(), O_RDWR | O_CREAT, 0600);
++  if (fd < 0 || ftruncate(fd, 4096) < 0)
++    return;
++  m_bridge = static_cast<volatile u32*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++  close(fd);
++  m_event_bridge = m_system.GetCoreTiming().RegisterEvent("StarletBridge", BridgePoll);
++  m_system.GetCoreTiming().ScheduleEvent(100000, m_event_bridge);
++}
++void WiiIPC::BridgePoll(Core::System& system, u64, s64 late)
++{
++  auto& ipc = system.GetWiiIPC();
++  volatile u32* const b = ipc.m_bridge;
++  b[B_READY] = 1;
++  if (b[B_BOOTGEN] != ipc.m_bridge_gen)
++  {
++    // Broadway's reset line moved: start from real reset state at the EXI boot code.
++    ipc.m_bridge_gen = b[B_BOOTGEN];
++    auto& ppc = system.GetPPCState();
++    system.GetPowerPC().Reset();
++    system.GetPowerPC().MSRUpdated();
++    for (u32 i = 0; i < 16; i++)
++    {
++      system.GetMemory().Write_U32(b[B_PPCRUN] ? b[B_CODE + i] : 0x48000000, 0x100 + i * 4);
++      ppc.iCache.Invalidate(system.GetMemory(), system.GetJitInterface(), 0x100 + i * 4);
++    }
++    ppc.pc = ppc.npc = 0x100;
++    ipc.m_ppc_irq_flags = 0;
++    NOTICE_LOG_FMT(OSREPORT, "bridge: Broadway {}", b[B_PPCRUN] ? "released" : "held in reset");
++  }
++  const u32 f = b[B_FLAGS], ie = b[B_PPCIE];
++  if (((f & F_Y1) && (ie & 0x10)) || ((f & F_Y2) && (ie & 0x20)))
++    ipc.m_ppc_irq_flags |= INT_CAUSE_IPC_BROADWAY;
++  ipc.UpdateInterrupts();
++  system.GetCoreTiming().ScheduleEvent(system.GetSystemTimers().GetTicksPerSecond() / 50000 - late,
++                                       ipc.m_event_bridge);
+ }
+ 
+ void WiiIPC::Reset()
+@@ -129,14 +190,29 @@ void WiiIPC::Shutdown()
+ 
+ void WiiIPC::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+ {
+-  mmio->Register(base | IPC_PPCMSG, MMIO::InvalidRead<u32>(), MMIO::DirectWrite<u32>(&m_ppc_msg));
++  mmio->Register(base | IPC_PPCMSG, MMIO::InvalidRead<u32>(),
++                 MMIO::ComplexWrite<u32>([](Core::System& system, u32, u32 val) {
++                   auto& wii_ipc = system.GetWiiIPC();
++                   wii_ipc.m_ppc_msg = val;
++                   if (wii_ipc.m_bridge)
++                     wii_ipc.m_bridge[B_PPCMSG] = val;
++                 }));
+ 
+   mmio->Register(base | IPC_PPCCTRL, MMIO::ComplexRead<u32>([](Core::System& system, u32) {
+                    auto& wii_ipc = system.GetWiiIPC();
+-                   return wii_ipc.m_ctrl.ppc();
++                   if (wii_ipc.m_bridge)
++                     return wii_ipc.m_bridge[B_FLAGS] | wii_ipc.m_bridge[B_PPCIE];
++                   return u32(wii_ipc.m_ctrl.ppc());
+                  }),
+                  MMIO::ComplexWrite<u32>([](Core::System& system, u32, u32 val) {
+                    auto& wii_ipc = system.GetWiiIPC();
++                   if (volatile u32* b = wii_ipc.m_bridge)
++                   {
++                     b[B_PPCIE] = val & 0x30;
++                     __atomic_fetch_and(&b[B_FLAGS], ~(val & (F_Y1 | F_Y2)), __ATOMIC_SEQ_CST);
++                     __atomic_fetch_or(&b[B_FLAGS], val & (F_X1 | F_X2), __ATOMIC_SEQ_CST);
++                     return;
++                   }
+                    wii_ipc.m_ctrl.ppc(val);
+                    // The IPC interrupt is triggered when IY1/IY2 is set and
+                    // Y1/Y2 is written to -- even when this results in clearing the bit.
+@@ -149,7 +225,11 @@ void WiiIPC::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+                                                         0);
+                  }));
+ 
+-  mmio->Register(base | IPC_ARMMSG, MMIO::DirectRead<u32>(&m_arm_msg), MMIO::InvalidWrite<u32>());
++  mmio->Register(base | IPC_ARMMSG, MMIO::ComplexRead<u32>([](Core::System& system, u32) {
++                   auto& wii_ipc = system.GetWiiIPC();
++                   return wii_ipc.m_bridge ? u32(wii_ipc.m_bridge[B_ARMMSG]) : wii_ipc.m_arm_msg;
++                 }),
++                 MMIO::InvalidWrite<u32>());
+ 
+   mmio->Register(base | PPC_IRQFLAG, MMIO::InvalidRead<u32>(),
+                  MMIO::ComplexWrite<u32>([](Core::System& system, u32, u32 val) {
+@@ -164,7 +244,7 @@ void WiiIPC::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+                  MMIO::ComplexWrite<u32>([](Core::System& system, u32, u32 val) {
+                    auto& wii_ipc = system.GetWiiIPC();
+                    wii_ipc.m_ppc_irq_masks = val;
+-                   if (wii_ipc.m_ppc_irq_masks & INT_CAUSE_IPC_BROADWAY)  // wtf?
++                   if (!wii_ipc.m_bridge && (wii_ipc.m_ppc_irq_masks & INT_CAUSE_IPC_BROADWAY))  // wtf?
+                      wii_ipc.Reset();
+                    system.GetIOS()->UpdateIPC();
+                    system.GetCoreTiming().ScheduleEvent(0, wii_ipc.m_event_type_update_interrupts,
+diff --git a/Source/Core/Core/HW/WII_IPC.h b/Source/Core/Core/HW/WII_IPC.h
+index 64144f4..47dfc8e 100644
+--- a/Source/Core/Core/HW/WII_IPC.h
++++ b/Source/Core/Core/HW/WII_IPC.h
+@@ -122,6 +122,8 @@ public:
+ 
+   void Init();
+   void Reset();
++  void BridgeInit();
++  static void BridgePoll(Core::System& system, u64 userdata, s64 cycles_late);
+   void Shutdown();
+   void DoState(PointerWrap& p);
+ 
+@@ -158,5 +160,8 @@ private:
+   CoreTiming::EventType* m_event_type_update_interrupts = nullptr;
+ 
+   Core::System& m_system;
++  volatile u32* m_bridge = nullptr;  // shared with an external Starlet emulator
++  u32 m_bridge_gen = 0;
++  CoreTiming::EventType* m_event_bridge = nullptr;
+ };
+ }  // namespace IOS

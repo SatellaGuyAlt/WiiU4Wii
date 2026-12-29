@@ -1,0 +1,333 @@
+// RPX (Cafe OS ELF) loader and WUHB (romfs bundle) reader.
+//
+// Broadway and Espresso share the PowerPC 750 user-mode ISA, so guest code is
+// not translated: it is relocated to wherever there is free Wii RAM and run
+// as is. Every import becomes a small stub that jumps to a native HLE function.
+#include "cafe.h"
+#include "opt.h"
+#include <zlib.h>
+#include <ogc/cache.h>
+
+Title g_title;
+
+static bool rd(FILE *f, u32 off, void *p, u32 n) {
+    return fseek(f, off, SEEK_SET) == 0 && fread(p, 1, n, f) == n;
+}
+
+// ---- WUHB --------------------------------------------------------------
+typedef struct { u32 magic, hdr; u64 dho, dhs, dto, dts, fho, fhs, fto, fts, data; } WuhbHdr;
+typedef struct { u32 parent, sibling, child, file, hash, nlen; } WDir;
+typedef struct { u32 parent, sibling; u64 off, size; u32 hash, nlen; } WFile;
+#define NIL 0xffffffffu
+
+static void add_entry(Title *t, const char *dir, const char *name, u32 nlen, u32 off, u32 size, bool d) {
+    if ((t->nent & 31) == 0) t->ent = realloc(t->ent, (t->nent + 32) * sizeof(PakEntry));
+    PakEntry *e = &t->ent[t->nent++];
+    e->path = malloc(strlen(dir) + nlen + 2);
+    sprintf(e->path, "%s%s%.*s", dir, nlen ? "/" : "", (int)nlen, name);
+    e->off = off; e->size = size; e->dir = d;
+}
+
+static void walk(Title *t, const WuhbHdr *h, const u8 *dt, const u8 *ft, u32 o, const char *parent, int depth) {
+    while (o != NIL && o + sizeof(WDir) <= h->dts && depth < 16) {
+        const WDir *d = (const WDir *)(dt + o);
+        if (o + sizeof(WDir) + d->nlen > h->dts) return;
+        add_entry(t, parent, (const char *)(d + 1), d->nlen, 0, 0, true);
+        const char *me = t->ent[t->nent - 1].path;
+        for (u32 f = d->file; f != NIL && f + sizeof(WFile) <= h->fts;) {
+            const WFile *w = (const WFile *)(ft + f);
+            if (f + sizeof(WFile) + w->nlen > h->fts) break;
+            add_entry(t, me, (const char *)(w + 1), w->nlen, (u32)(h->data + w->off), (u32)w->size, false);
+            f = w->sibling;
+        }
+        walk(t, h, dt, ft, d->child, me, depth + 1);
+        if (!depth) return;
+        o = d->sibling;
+    }
+}
+
+static void read_meta(Title *t, u32 off, u32 size) {
+    char buf[1024], *save, *l;
+    if (size > sizeof buf - 1) size = sizeof buf - 1;
+    if (!rd(t->f, off, buf, size)) return;
+    buf[size] = 0;
+    for (l = strtok_r(buf, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
+        if (!strncmp(l, "longname=", 9)) snprintf(t->title, sizeof t->title, "%s", l + 9);
+        if (!strncmp(l, "author=", 7)) snprintf(t->author, sizeof t->author, "%s", l + 7);
+    }
+}
+
+static void dumped(Title *t);
+bool title_open(Title *t, const char *path) {
+    memset(t, 0, sizeof *t);
+    snprintf(t->path, sizeof t->path, "%s", path);
+    const char *b = strrchr(path, '/');
+    snprintf(t->title, sizeof t->title, "%s", b ? b + 1 : path);
+    if (!(t->f = fopen(path, "rb"))) return false;
+    WuhbHdr h;
+    if (!rd(t->f, 0, &h, sizeof h)) { title_close(t); return false; }
+    if (h.magic == 0x7f454c46) { dumped(t); return true; }                    // bare RPX
+    if (h.magic != 0x57554842 || h.dts > 1 << 20 || h.fts > 1 << 20) { title_close(t); return false; }
+    t->wuhb = true;
+    u8 *dt = malloc(h.dts), *ft = malloc(h.fts);
+    bool ok = dt && ft && rd(t->f, h.dto, dt, h.dts) && rd(t->f, h.fto, ft, h.fts);
+    if (ok) walk(t, &h, dt, ft, 0, "", 0);
+    free(dt); free(ft);
+    for (int i = 0; i < t->nent; i++) {
+        const char *p = t->ent[i].path;
+        if (!strcmp(p, "/code/root.rpx")) t->rpx_off = t->ent[i].off;
+        if (!strcmp(p, "/meta/meta.ini")) read_meta(t, t->ent[i].off, t->ent[i].size);
+    }
+    if (!t->rpx_off) { title_close(t); return false; }
+    return true;
+}
+
+// <title>/code/x.rpx with <title>/content and <title>/meta beside it, as dumped.
+static void dumped(Title *t) {
+    char p[300], l[256]; char *c = strstr(t->path, "/code/"); if (!c) return;
+    snprintf(t->root, sizeof t->root, "%.*s", (int)(c - t->path), t->path);
+    snprintf(p, sizeof p, "%s/meta/meta.xml", t->root); FILE *f = fopen(p, "r"); if (!f) return;
+    t->retail = true;
+    while (fgets(l, sizeof l, f)) {
+        char *a = strchr(l, '>'), *e = a ? strstr(a, "</") : NULL; if (!e) continue; *e = 0;
+        if (strstr(l, "<shortname_en ")) snprintf(t->title, sizeof t->title, "%s", a + 1);
+        if (strstr(l, "<publisher_en ")) snprintf(t->author, sizeof t->author, "%s", a + 1);
+    }
+    fclose(f);
+}
+void title_close(Title *t) {
+    if (t->f) fclose(t->f);
+    for (int i = 0; i < t->nent; i++) free(t->ent[i].path);
+    free(t->ent);
+    t->f = NULL; t->ent = NULL; t->nent = 0;
+}
+
+// ---- RPX ---------------------------------------------------------------
+typedef struct { u32 name, type, flags, addr, off, size, link, info, align, esize; } Shdr;
+typedef struct { u32 name, value, size; u8 info, other; u16 shndx; } Sym;
+typedef struct { u32 off, info; s32 add; } Rela;
+enum { SHT_RELA = 4, SHT_NOBITS = 8, SHT_SYMTAB = 2,
+       SHT_RPL_IMPORTS = 0x80000002, SHT_RPL_FILEINFO = 0x80000004,
+       SHF_ALLOC = 2, SHF_EXEC = 4, SHF_DEFLATED = 0x08000000 };
+#define STUB_WORDS 6
+
+// Reads one section front to back, inflating on the fly.
+typedef struct { FILE *f; u32 off, left; bool z; z_stream s; u8 in[8192]; } Stream;
+
+static u32 sec_size(Title *t, const Shdr *s) {
+    u32 n = s->size;
+    if ((s->flags & SHF_DEFLATED) && s->type != SHT_NOBITS && !rd(t->f, t->rpx_off + s->off, &n, 4)) return 0;
+    return n;
+}
+static bool st_open(Stream *st, Title *t, const Shdr *s) {
+    memset(&st->s, 0, sizeof st->s);
+    st->f = t->f; st->off = t->rpx_off + s->off; st->left = s->size; st->z = s->flags & SHF_DEFLATED;
+    if (st->z) { st->off += 4; st->left -= 4; return inflateInit(&st->s) == Z_OK; }
+    return true;
+}
+static u32 st_read(Stream *st, void *p, u32 n) {
+    if (!st->z) {
+        if (n > st->left) n = st->left;
+        if (!rd(st->f, st->off, p, n)) return 0;
+        st->off += n; st->left -= n;
+        return n;
+    }
+    st->s.next_out = p; st->s.avail_out = n;
+    while (st->s.avail_out) {
+        if (!st->s.avail_in) {
+            u32 c = st->left < sizeof st->in ? st->left : sizeof st->in;
+            if (!c || !rd(st->f, st->off, st->in, c)) break;
+            st->off += c; st->left -= c; st->s.next_in = st->in; st->s.avail_in = c;
+        }
+        int r = inflate(&st->s, Z_NO_FLUSH);
+        if (r != Z_OK) break;
+    }
+    return n - st->s.avail_out;
+}
+static void st_close(Stream *st) { if (st->z) inflateEnd(&st->s); }
+
+static void *sec_load(Stream *st, Title *t, const Shdr *s, void *dst, u32 *out) {
+    u32 n = sec_size(t, s);
+    void *p = dst ? dst : malloc(n + 1);
+    if (!p || !st_open(st, t, s)) return NULL;
+    u32 got = st_read(st, p, n);
+    st_close(st);
+    if (got != n) { if (!dst) free(p); return NULL; }
+    if (!dst) ((u8 *)p)[n] = 0;
+    if (out) *out = n;
+    return p;
+}
+
+static __attribute__((used)) u32 unresolved(const char *name) {
+    static const char *seen[64]; static int n;
+    for (int i = 0; i < n; i++) if (seen[i] == name) return 0;
+    if (n < 64) seen[n++] = name;
+    LOG("call to unimplemented import %s (returning 0)", name);
+    return 0;
+}
+extern char unresolved_thunk[];
+__asm__(".text\n.globl unresolved_thunk\nunresolved_thunk:\n mr 3,11\n b unresolved\n");
+
+typedef struct { u8 *text, *data; } Bases;
+static u8 *xlat(const Bases *b, u32 a) {
+    if (a >= 0x02000000 && a < 0x10000000) return b->text + (a - 0x02000000);
+    if (a >= 0x10000000 && a < 0xC0000000) return b->data + (a - 0x10000000);
+    return NULL;
+}
+static Shdr *read_shdrs(Title *t, u32 *entry, int *n) {
+    u8 eh[52];
+    if (!rd(t->f, t->rpx_off, eh, 52) || *(u32 *)eh != 0x7f454c46 || eh[4] != 1 || eh[5] != 2 ||
+        *(u16 *)(eh + 18) != 20 || *(u16 *)(eh + 16) != 0xFE01) return NULL;
+    *entry = *(u32 *)(eh + 24); *n = *(u16 *)(eh + 48);
+    Shdr *sh = malloc(*n * sizeof(Shdr));
+    if (sh && !rd(t->f, t->rpx_off + *(u32 *)(eh + 32), sh, *n * sizeof(Shdr))) { free(sh); return NULL; }
+    return sh;
+}
+static void extents(Title *t, Shdr *sh, int n, u32 *text, u32 *data) {
+    u32 te = 0, de = 0, nimp = 0;
+    for (int i = 0; i < n; i++) {
+        if (sh[i].type == SHT_RPL_IMPORTS) nimp += sec_size(t, &sh[i]) / 8;
+        if (!(sh[i].flags & SHF_ALLOC)) continue;
+        u32 end = sh[i].addr + sec_size(t, &sh[i]);
+        if (sh[i].addr >= 0x02000000 && sh[i].addr < 0x10000000) { if (end - 0x02000000 > te) te = end - 0x02000000; }
+        else if (sh[i].addr >= 0x10000000 && sh[i].addr < 0xC0000000) { if (end - 0x10000000 > de) de = end - 0x10000000; }
+    }
+    *text = ((te + 31) & ~31) + nimp * STUB_WORDS * 4;
+    *data = de;
+}
+u32 rpx_image_size(Title *t) {
+    u32 e, a, b; int n;
+    Shdr *sh = read_shdrs(t, &e, &n);
+    if (!sh) return 0;
+    extents(t, sh, n, &a, &b);
+    free(sh);
+    return ((a + 0xfff) & ~0xfff) + ((b + 0xfff) & ~0xfff);
+}
+
+extern Region g_image;
+bool rpx_load(Title *t, Module *m) {
+    int n; u32 entry, tsz, dsz, symn = 0;
+    Shdr *sh = read_shdrs(t, &entry, &n);
+    if (!sh) { LOG("not a Cafe RPX"); return false; }
+    Stream *st = malloc(sizeof *st);
+    extents(t, sh, n, &tsz, &dsz);
+    Bases b = { g_image.base, (u8 *)g_image.base + ((tsz + 0xfff) & ~0xfff) };
+    memset(g_image.base, 0, g_image.size);
+    m->stack = 0x10000; m->preinit = 0;
+
+    u32 *val = NULL; char *str = NULL; int symi = -1;      // only the final value of each symbol is kept
+    for (int i = 0; i < n; i++) {
+        Shdr *s = &sh[i];
+        if (s->type == SHT_SYMTAB) {
+            symn = sec_size(t, s) / sizeof(Sym); symi = i;
+            if (!(str = sec_load(st, t, &sh[s->link], NULL, NULL))) return false;
+            val = symn * 4 < 0x40000 ? malloc(symn * 4) : symn * 4 <= g_tex.size ? g_tex.base : NULL;   // retail tables are huge; no texture lives there yet
+        } else if (s->type == SHT_RPL_FILEINFO) {
+            u32 fi[24]; rd(t->f, t->rpx_off + s->off, fi, sizeof fi);
+            if (fi[11] > m->stack) m->stack = fi[11];
+        } else if ((s->flags & SHF_ALLOC) && s->type == 1 && xlat(&b, s->addr)) {
+            if (!sec_load(st, t, s, xlat(&b, s->addr), NULL)) { LOG("section %d failed to inflate", i); return false; }
+        }
+    }
+    if (!val) { LOG("no usable symbol table"); return false; }
+
+    // Turn every symbol into its final Wii address, binding imports as we go.
+    u32 *stub = (u32 *)(b.text + tsz), nres = 0, nmiss = 0, *setsize = NULL, *closefont = NULL;
+    static Sym chunk[256]; st_open(st, t, &sh[symi]);
+    for (u32 i = 0; i < symn; val[i] = chunk[i & 255].value, i++) {
+        if (!(i & 255) && !st_read(st, chunk, sizeof chunk)) return false;
+        Sym *y = &chunk[i & 255];
+        const char *name = str + y->name;
+        if (y->shndx && y->shndx < n && sh[y->shndx].type == SHT_RPL_IMPORTS) {
+            if ((y->info & 15) == 3 || !*name || (y->value & 7) || y->value < sh[y->shndx].addr + 8) { y->value = 0; continue; }
+            void *fn = hle_find(name);
+            if (!(sh[y->shndx].flags & SHF_EXEC)) {
+                if (!fn) LOG("missing data import %s", name);
+                y->value = (u32)fn;
+                continue;
+            }
+            u32 target = (u32)fn, tag = 0;
+            if (!fn) { target = (u32)unresolved_thunk; tag = (u32)strdup(name); nmiss++; LOG("no HLE for %s", name); }
+            stub -= STUB_WORDS;
+            stub[0] = 0x3D800000 | target >> 16;        // lis  r12, target@h
+            stub[1] = 0x618C0000 | (target & 0xffff);   // ori  r12, r12, target@l
+            stub[2] = 0x7D8903A6;                       // mtctr r12
+            stub[3] = 0x3D600000 | tag >> 16;           // lis  r11, name@h
+            stub[4] = 0x616B0000 | (tag & 0xffff);      // ori  r11, r11, name@l
+            stub[5] = 0x4E800420;                       // bctr
+            y->value = (u32)stub; nres++;
+        } else {
+            u8 *p = xlat(&b, y->value);
+            if (!strcmp(name, "__preinit_user") && p) m->preinit = (u32)p;
+            if (p) y->value = (u32)p;
+            if (p && !strcmp(name, "TTF_SetFontSizeDPI")) setsize = (u32 *)p;
+            if (p && !strcmp(name, "TTF_CloseFont")) closefont = (u32 *)p;
+        }
+    }
+
+    st_close(st);
+    u32 nrel = 0;
+    Rela *r = malloc(1024 * sizeof(Rela));
+    for (int i = 0; i < n; i++) {
+        if (sh[i].type != SHT_RELA || !xlat(&b, sh[sh[i].info].addr)) continue;
+        u32 left = sec_size(t, &sh[i]) / sizeof(Rela);
+        st_open(st, t, &sh[i]);
+        while (left) {
+            u32 c = left < 1024 ? left : 1024;
+            if (st_read(st, r, c * sizeof(Rela)) != c * sizeof(Rela)) { LOG("bad relocs"); return false; }
+            for (u32 k = 0; k < c; k++) {
+                u32 type = r[k].info & 255, si = r[k].info >> 8;
+                u8 *p = xlat(&b, r[k].off);
+                if (!type) continue;
+                if (!p || si >= symn) { LOG("bad reloc @%08x", (unsigned)r[k].off); return false; }
+                u32 v = val[si] + r[k].add, d = v - (u32)p;
+                switch (type) {
+                case 1:   *(u32 *)p = v; break;                            // ADDR32
+                case 4:   *(u16 *)p = v; break;                            // ADDR16_LO
+                case 5:   *(u16 *)p = v >> 16; break;                      // ADDR16_HI
+                case 6:   *(u16 *)p = (v + 0x8000) >> 16; break;           // ADDR16_HA
+                case 10:  *(u32 *)p = (*(u32 *)p & 0xfc000003) | (d & 0x03fffffc); break;  // REL24
+                case 11:  *(u32 *)p = (*(u32 *)p & 0xffff0003) | (d & 0xfffc); break;      // REL14
+                case 251: *(u16 *)p = (d + 0x8000) >> 16; break;           // GHS_REL16_HA
+                case 252: *(u16 *)p = d >> 16; break;                      // GHS_REL16_HI
+                case 253: *(u16 *)p = d; break;                            // GHS_REL16_LO (addend is pre-biased by 2)
+                default:  LOG("unsupported reloc type %u", (unsigned)type); return false;
+                }
+                nrel++;
+            }
+            left -= c;
+        }
+        st_close(st);
+    }
+    // libgcc's __eabi() repoints r13/r2 at the title's own small-data areas. RPX
+    // code never uses them, but libogc addresses its globals (also from
+    // interrupts) through r13, so those two loads must not happen.
+    u32 neabi = 0;
+    for (int i = 0; i < n; i++) if ((sh[i].flags & SHF_EXEC) && sh[i].type == 1) {
+        u32 *w = (u32 *)xlat(&b, sh[i].addr), c = sec_size(t, &sh[i]) / 4;
+        for (u32 k = 0; w && k + 8 < c; k++) if (w[k] == 0x81AB0004)                 // lwz r13,4(r11)
+            for (u32 j = k + 1; j < k + 8; j++) if (w[j] == 0x804B0010) { w[k] = w[j] = 0x60000000; neabi++; break; }   // lwz r2,16(r11)
+    }
+    LOG("%u small-data setups neutralised", (unsigned)neabi);
+    // New Super Mario Bros. U draws the player's Mii from Nintendo's face parts file
+    // in console storage, which no game dump holds. Without it there is no model, and
+    // the menu uses model 0 unchecked: leave an icon without a model out.
+    if (g_title.retail) for (int i = 0; i < n; i++) if ((sh[i].flags & SHF_EXEC) && sh[i].type == 1) {
+        u32 *w = (u32 *)xlat(&b, sh[i].addr), c = sec_size(t, &sh[i]) / 4, got = 0;
+        for (u32 k = 0; w && k + 8 < c; k++) if ((w[k] & 0xffe0ffff) == 0x80A00CA4)          // lwz r5,3236(rX)
+            for (u32 j = k + 1; j < k + 8; j++) if ((w[j] & 0xfc000003) == 0x48000001) {
+                s32 o = (s32)(w[j] << 6) >> 6 & ~3; extern u32 mii_draw; extern char mii_guard[]; u32 to = (u32)&w[j] + o; if (got && to != mii_draw) break;
+                mii_draw = to; w[j] = 18u << 26 | (((u32)mii_guard - (u32)&w[j]) & 0x3fffffc) | 1; got++; break; }
+        if (got) LOG("%u Mii icon draws guarded", (unsigned)got);
+    }
+    free(r); if (val != g_tex.base) free(val); free(str); free(sh); free(st);
+    DCFlushRange(g_image.base, g_image.size);
+    ICInvalidateRange(g_image.base, g_image.size);
+    opt_patch(setsize, closefont);
+    m->entry = (u32)xlat(&b, entry);
+    LOG("%s: text %p data %p, %u relocs, %u imports (%u missing), entry %08x", t->title, b.text, b.data,
+        (unsigned)nrel, (unsigned)nres, (unsigned)nmiss, (unsigned)m->entry);
+    return true;
+}
+u32 mii_draw;
+asm(".globl mii_guard\nmii_guard: cmpwi 5,0\nbeqlr\nlis 12,mii_draw@ha\nlwz 12,mii_draw@l(12)\nmtctr 12\nbctr");
