@@ -1,7 +1,8 @@
-# CPAGE 2 for Broadway, see cpage.h for the format and cpage.c for the same in C.
+# CPAGE 3 for Broadway, see cpage.h for the format and cpage.c for the same in C.
     .text
 # ---- uint32_t cpage_pack(const void *page, void *dst, uint32_t limit, uint16_t *hash) ----
 # r3 page   r4 dst   r5 dst+limit   r6 hash   r7 output   r8 place of the open flag word
+# r17 scratch   r18 distance of the last match
 # r9 flags, a 1 above the tags so far   r10 word before   r11 this word   r12 offset in the page
 # r19 scratch   r20 its high half   r21 page+4   r22 next word   r23 0x10000000   r24 its hash   r25 next line to prefetch
 # r26 dst+slack   r27 0x01000000   r28 hash factor   r30 place in the hash table   r31 tag
@@ -10,17 +11,18 @@
     .type cpage_pack, @function
     .balign 32
 cpage_pack:
-    stwu    1, -64(1)
-    stmw    19, 12(1)
+    stwu    1, -80(1)
+    stmw    17, 16(1)
     add     5, 4, 5
     mr      8, 4
     addi    7, 4, 4
     li      9, 1
     li      10, 0
     li      20, 0
+    li      18, 4
     li      12, 0
     addi    21, 3, 4
-    addi    26, 4, 200
+    addi    26, 4, 60
     lis     27, 0x0100
     lis     28, 0x9E37
     ori     28, 28, 0x79B1
@@ -159,8 +161,29 @@ lower:
     .balign 32
 repeat:                         # the word was at offset r31 already?
     cmplw   0, 31, 12
-    subfic  0, 12, 4096
+    subf    30, 18, 12
     bge-    0, plain            # no, stale entry
+    add     30, 3, 30           # also where the last match came from? Up to three words
+    lwz     19, 0(30)           # from there cost nothing but their tags
+    lwz     0, 4(30)
+    cmplw   0, 19, 11
+    bne-    0, far
+    cmplw   0, 0, 22
+    add     17, 3, 12
+    bne     0, again
+    lwz     0, 8(30)
+    lwz     19, 8(17)
+    cmplw   0, 0, 19
+    lwz     0, 12(30)
+    lwz     17, 12(17)
+    bne     0, again
+    cmplw   0, 0, 17
+    beq     0, far
+again:
+    li      31, 15
+    b       next
+far:
+    subfic  0, 12, 4096
     srwi    0, 0, 2             # words left in the page
     add     30, 3, 31
     add     24, 3, 12
@@ -189,7 +212,8 @@ repeat:                         # the word was at offset r31 already?
     addis   0, 11, 0x0080
     cmplw   0, 0, 27
     blt     0, single
-4:  srwi    31, 31, 2
+4:  mr      18, 31
+    srwi    31, 31, 2
     addi    0, 30, -4
     rlwimi  31, 0, 8, 16, 21
     mr      12, 24
@@ -236,14 +260,14 @@ finish:
     blt+    0, 2f
 giveup:
     li      3, 0
-2:  lmw     19, 12(1)
-    addi    1, 1, 64
+2:  lmw     17, 16(1)
+    addi    1, 1, 80
     blr
     .size cpage_pack, .-cpage_pack
 
 # ---- void *cpage_unpack(const void *src, void *page) ----
 # r0 the 4 bytes at r3, always loaded ahead   r3 source   r4 last word's place   r5 flags left
-# r6 handler of the next token   r7 last word   CTR tokens left in the group
+# r6 handler of the next token   r11 4 - distance of the last match   r7 last word   CTR tokens left in the group
 # Handlers are 64 bytes apart, the table is aligned to 1 KB.
     .globl cpage_unpack
     .type cpage_unpack, @function
@@ -262,12 +286,13 @@ cpage_unpack:
     addi    4, 4, -4
     li      7, 0
     li      10, 68
-    li      11, 8
+    li      11, 0
 group8:
     mr      5, 0
     lwzu    0, 4(3)
+    li      8, 8
     rlwimi  6, 5, 10, 22, 25
-    mtctr   11
+    mtctr   8
     slwi    5, 5, 4
     dcbt    3, 10
     mtlr    6
@@ -379,6 +404,7 @@ table:                          # 0 RR
     NEXT
     rlwinm. 9, 0, 18, 20, 29    # distance in bytes
     srwi    8, 0, 26            # length - 1
+    subfic  11, 9, 4
     subf    9, 9, 4
     lwzu    0, 2(3)
     cmplwi  1, 8, 0
@@ -408,7 +434,11 @@ table:                          # 0 RR
     clrlwi  7, 7, 16
     stwu    7, 4(4)
     GO
-    .balign 64                  # 15 is not used
+    .balign 64                  # 15 one word from the distance of the last match
+    NEXT
+    lwzx    7, 4, 11
+    stwu    7, 4(4)
+    GO
 more:                           # r8 words to go, from behind r9 to behind r4
     subf    10, 9, 4
     cmplwi  0, 8, 63

@@ -27,7 +27,7 @@ extern void vm_dsi(void);
 
 typedef struct { u16 frame, size; u32 loc; } Page;       // frame+1; packed size, 0 = no copy
 enum { UNIFORM = 1 };                                    // size 1: loc is the word it is filled with
-VmStats g_vm; u32 g_vm_size; bool g_vm_sparse; u8 *g_vm_low; u32 g_vm_lowsize;
+VmStats g_vm; u32 g_vm_size; bool g_vm_sparse; u8 *g_vm_low, *g_vm_low2; u32 g_vm_lowsize, g_vm_low2size;
 static KMutex s_lock, s_rd; static KCondVar s_cv;           // s_rd: one reader at a time, taken before s_lock
 #define NIO 12
 static u32 *s_htab; static u32 s_hmask;
@@ -35,7 +35,9 @@ static u32 *s_htab; static u32 s_hmask;
 static Page **s_dir, s_none[512]; static u32 *s_owner;
 #define PAGE(pg) (&s_dir[(pg) >> 9][(pg) & 511])
 static u8 *s_pinned;   // per page; per frame
-static u8 *s_frames, *s_pool, *s_io; static u32 s_nframe, s_hand, s_npage, s_fresh;
+static u8 *s_frames, *s_pool, *s_io, *s_pool1; static u32 s_nseg1;      // the first s_nseg1 blocks of the pool lie in MEM1
+#define SEG(i) ((i) < s_nseg1 ? s_pool1 + (i) * BLK : s_pool + ((i) - s_nseg1) * BLK)
+static u32 s_nframe, s_hand, s_npage, s_fresh;
 static u16 *s_live, *s_seg; static u16 *s_blkof;   // per block; per pool segment
 static u32 s_nblk, s_nseg, s_open, s_off, s_openseg, s_oldest, s_blkhand;
 static u32 s_nio, s_iobl[NIO], s_ioage[NIO], s_iot, s_miss[8];   // blocks read whole lately, and blocks only one page was read from
@@ -89,7 +91,7 @@ static u32 blk_alloc(void) {
 static bool seg_free(u32 seg) { u32 b = s_blkof[seg]; return b == NOSEG; }
 static void open_seg(u32 seg) {
     u32 b = blk_alloc(); if (b == ~0u) die("out of swap space");
-    s_nfseg--; s_blkof[seg] = b; s_seg[b] = seg; s_openseg = seg; s_open = b; s_off = 0; memset(s_pool + seg * BLK, 0, 4);
+    s_nfseg--; s_blkof[seg] = b; s_seg[b] = seg; s_openseg = seg; s_open = b; s_off = 0; memset(SEG(seg), 0, 4);
 }
 // Live pages of a block move to the open segment. Only with 2 segments spare.
 static void compact(u32 b, const u8 *src) {
@@ -108,7 +110,7 @@ static bool flush_one(bool unlock) {                     // oldest first; segmen
     s_oldest = seg; u32 b = s_blkof[seg];
     if (s_live[b]) {                                     // stays readable until it is on disk
         g_vm.blk_out++; if (unlock) { s_busyseg = seg; KMutexUnlock(&s_lock); }
-        disk(true, b, 0, BLK, s_pool + seg * BLK);
+        disk(true, b, 0, BLK, SEG(seg));
         if (unlock) { KMutexLock(&s_lock); s_busyseg = ~0u; }
     }
     release(seg); return true;
@@ -128,7 +130,7 @@ static void reclaim(void) {                              // get back to 3 free p
         else {                                           // no disk: squeeze the emptiest segment
             u32 best = ~0u, n = ~0u; for (u32 i = 0; i < s_nseg; i++) if (!seg_free(i) && i != s_openseg && s_live[s_blkof[i]] < n) n = s_live[s_blkof[i]], best = i;
             if (best == ~0u) die("pool too small");
-            compact(s_blkof[best], s_pool + best * BLK); release(best);
+            compact(s_blkof[best], SEG(best)); release(best);
         }
     }
     if (s_next) spare_blocks();
@@ -140,10 +142,10 @@ static void append(u32 pg, const void *data, u32 size) {
         if (s == s_openseg) die("pool overrun");
         open_seg(s);
     }
-    u8 *d = s_pool + s_openseg * BLK + s_off;
+    u8 *d = SEG(s_openseg) + s_off;
     *(u32 *)d = (pg + 1) << 13 | size; memcpy(d + 4, data, size);
     PAGE(pg)->size = size; PAGE(pg)->loc = s_open << 14 | (s_off + 4) >> 2; s_live[s_open]++;
-    s_off += need; if (s_off + 4 <= BLK) *(u32 *)(s_pool + s_openseg * BLK + s_off) = 0;
+    s_off += need; if (s_off + 4 <= BLK) *(u32 *)(SEG(s_openseg) + s_off) = 0;
 }
 
 // ---- frames ----------------------------------------------------------------------
@@ -206,7 +208,7 @@ static void page_in(u32 pg, u8 *f) {                     // from anywhere but th
         return;
     }
     u32 b = p->loc >> 14, o = (p->loc & 0x3fff) << 2;
-    if (s_seg[b] != NOSEG) { g_vm.pool_in++; unpack(p, s_pool + s_seg[b] * BLK + o, f); }
+    if (s_seg[b] != NOSEG) { g_vm.pool_in++; unpack(p, SEG(s_seg[b]) + o, f); }
     else { int k = cached(b); g_vm.disk_in++; s_ioage[k] = ++s_iot; unpack(p, s_io + k * BLK + o, f); }
 }
 static void install(u32 pg, u32 f) { PAGE(pg)->frame = f + 1; s_owner[f] = pg; s_dirty[f] = 0; g_vm.faults++; }
@@ -307,7 +309,8 @@ u32 vm_init(void *ram, u32 size, u32 want, int dev, const VmExtent *ext, int n) 
     if (!want) return 0;
     s_npage = want / PG;
     u32 nd = (s_npage + 511) / 512; s_dir = TAB(nd * sizeof(Page *)); s_live = TAB(s_nblk * 2); s_seg = TAB(s_nblk * 2); s_blkof = TAB(s_nseg * 2);
-    s_io = TAKE(32, BLK * s_nio); s_cio = TAKE(32, BLK); s_pool = TAKE(32, pool);
+    s_io = TAKE(32, BLK * s_nio); s_cio = TAKE(32, BLK); s_pool1 = (u8 *)((u32)g_vm_low2 + 31 & ~31); s_nseg1 = g_vm_low2size > 32 ? (g_vm_low2size - 32) / BLK : 0; if (s_nseg1 >= s_nseg) s_nseg1 = 0;
+    s_pool = TAKE(32, pool - s_nseg1 * BLK);
     s_nframe = (end - a - 64) / PG; s_owner = TAB(s_nframe * 4); s_free = TAB(s_nframe * 2); s_pinned = TAB(s_nframe); s_dirty = TAB(s_nframe);
     s_frames = TAKE(PG, 0); s_nframe = (end - (u32)s_frames) / PG; if (s_nframe > 0xfffe) s_nframe = 0xfffe;
     memset(s_htab, 0, ht); for (u32 i = 0; i < nd; i++) s_dir[i] = s_none; memset(s_live, 0, s_nblk * 2); memset(s_seg, 0xff, s_nblk * 2);
@@ -330,7 +333,7 @@ u32 vm_init(void *ram, u32 size, u32 want, int dev, const VmExtent *ext, int n) 
 }
 #else
 bool vm_map_fast(void) { return false; }
-VmStats g_vm; u32 g_vm_size; bool g_vm_sparse; u8 *g_vm_low; u32 g_vm_lowsize;
+VmStats g_vm; u32 g_vm_size; bool g_vm_sparse; u8 *g_vm_low, *g_vm_low2; u32 g_vm_lowsize, g_vm_low2size;
 void vm_pin(void *p, u32 len) {}
 void vm_discard(void *d, u32 len) {}
 u32 vm_init(void *r, u32 s, u32 w, int d, const VmExtent *e, int n) { return 0; }

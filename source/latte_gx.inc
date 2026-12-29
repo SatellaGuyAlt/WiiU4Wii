@@ -218,7 +218,7 @@ static void light_(PVtx *v) {
     } bool bent = s_pick && s_psh->p.bent && s_gtx && !s_gtx->aonly && !s_gcut; float k = bent && s_psh->p.wide ? 4 : 2; s_pu = s_pv_ = s_pz = 0; corner(v, bent ? s_gtx->hi : k_white, b); v->u = s_pu; v->v = s_pv_; v->layer = s_pick && L.tex[1][s_pick->unit].dim == 5 && s_pz > 0 ? (int)(s_pz + .5f) : 0; if (v->layer && v->layer >= L.tex[1][s_pick->unit].depth) v->layer = 0;
     if (s_pick && s_psh->p.pure && !s_gcut && !bent) memset(a, 0, 16);     // bent: `a` is for the dark end of the texture, not for black
     else if (s_pick) { corner(v, bent ? s_gtx->lo : k_black, a); if (s_gcut) { a[3] = 0; b[3] = 1; } } else { memcpy(a, b, 16); memset(b, 0, 16); goto out; }
-    if (bent) { for (int i = 0; i < 4; i++) { int c = s_gtx->fmt == GX_TF_I8 ? 0 : i; float l = s_gtx->lo[c], h = s_gtx->hi[c], m = (l + h) / 2, o = (a[i] + b[i]) / 2; b[i] = (b[i] - a[i]) / (h - l); if (b[i] < 0) b[i] = 0; if (b[i] > (i < 3 ? k : 2)) b[i] = i < 3 ? k : 2; a[i] = o - b[i] * m; if (a[i] < 0) { a[i] = 0; b[i] = o / m; } } }
+    if (bent) { for (int i = 0; i < 4; i++) { int c = s_gtx->fmt == GX_TF_I8 || s_psh->p.one ? 0 : i; float l = s_gtx->lo[c], h = s_gtx->hi[c], m = (l + h) / 2, o = (a[i] + b[i]) / 2; b[i] = (b[i] - a[i]) / (h - l); if (b[i] < 0) b[i] = 0; if (b[i] > (i < 3 ? k : 2)) b[i] = i < 3 ? k : 2; a[i] = o - b[i] * m; if (a[i] < 0) { a[i] = 0; b[i] = o / m; } } }
     else for (int i = 0; i < 4; i++) { b[i] = (b[i] - a[i]); if (b[i] < 0) { a[i] += b[i] * .5f; b[i] = 0; } }
     out: for (int i = 0; i < 4; i++) { float f = i < 3 ? 1 / k : .5f; a[i] *= f; b[i] *= f; } if (s_gfa) { a[3] = s_gconst * .5f; b[3] = 0; } v->cm = pack(b); v->ca = pack(a);
 }
@@ -244,8 +244,8 @@ static void cc_draw(const void *ix, u32 base, u32 count) {
         if (c->type == C_TEX) for (u32 q = 0; q < c->n; q++) { const Tex *t = &c->t[q]; Tx *x = &s_tx[1][t->unit]; if (t->op < 2) { ok = false; continue; } if (!x->ok) tx_bind(1, t->unit); h = cmix(h, &L.tex[1][t->unit], sizeof(Surf)); h = cmix(h, L.smp[1][t->su], 12); if (x->t && x->t->depth) s_csoft = true; else if (x->t) h = h * 31 + (x->t->sum ? x->t->sum : x->t->ver); } }
     s_cin = ok ? h | 1 : 0;
 }
-#ifdef PROF
 static void tsample(Tex *t, float u, float v, float *o) { Tx *x = &s_tx[1][t->unit]; if (!x->ok) tx_bind(1, t->unit); const Lv *l = &x->l[x->nlev > 2 ? 2 : x->nlev - 1]; float f[6]; fetch(x, l, (u - floorf(u)) * l->w, (v - floorf(v)) * l->h, 0, f); f[4] = 0; f[5] = 1; for (int k = 0; k < 4; k++) o[k] = f[x->m[k]]; }
+#ifdef PROF
 static void verify(PVtx *v) {                                   // the shader itself against what the GPU will make of it
     static u32 n, told; if (++n % 397 || told > 200) return; Tex *p = s_pick, *q = s_pick2; if (!p || !q || s_psh->p.sel == 9) return; PVtx w = *v; w.lit = false; light_(&w); float t1[4], t2[4], r[4], m[4], e = 0; tsample(p, w.u, w.v, t1); tsample(q, w.u2, w.v2, t2);
     s_pick = s_pick2 = NULL; corner(v, k_white, r); s_pick = p; s_pick2 = q; float same[4]; run2(v, t1, t2, same);
@@ -325,7 +325,7 @@ static float vary(Tex *t) { Tx *x = &s_tx[1][t->unit]; const Lv *l = &x->l[x->nl
 static bool deep(const Surf *s) { return s->img && (s->img == s_edb || s->img == L.db.img); }
 static bool s_sure;                                             // not while everything is faded out
 static bool choose(const PVtx *v[3]) {                           // false: a pass over the depth picture, which is not to be had
-    s_pick2 = NULL; s_psh->p.pick2 = NULL; Tex *best = NULL, *first = NULL; float bs = 0; bool cut = false; int n = 0; float b0[4];
+    s_flatby = s_psh->p.flat = NULL; s_pick2 = NULL; s_psh->p.pick2 = NULL; Tex *best = NULL, *first = NULL; float bs = 0; bool cut = false; int n = 0; float b0[4];
     for (int i = 0; i < s_psh->ncf; i++) if (s_psh->cf[i].type == C_TEX) for (u32 k = 0; k < s_psh->cf[i].n; k++) {
         Tex *t = &s_psh->cf[i].t[k]; Surf *f = &L.tex[1][t->unit]; if (deep(f) && L.db.img && big_ok(&L.cb[0]) && f->w >= 960) return false; if (!t->simple || !f->img || (f->dim != 1 && f->dim != 5)) continue;
         Tx *x = &s_tx[1][t->unit]; if (!x->ok) tx_bind(1, t->unit); if (x->kind == K_TZ || x->kind == K_TW) continue; n++; if (!first) first = t;
@@ -333,6 +333,7 @@ static bool choose(const PVtx *v[3]) {                           // false: a pas
         if (s > 0) s *= vary(t); if (s > bs) { bs = s; best = t; cut = c; }
     }
     s_sure = bs > .05f; if (!best) best = first; s_pick = best; s_psh->p.pick = best; s_psh->p.cut = cut; s_psh->p.pure = best && bs > .05f; if (best) for (int j = 0; j < 3; j++) { corner(v[j], k_black, b0); for (int q = 0; q < 4; q++) if (b0[q] > .012f) s_psh->p.pure = false; }
+    s_psh->p.one = 0; if (best && !cut) { Tx *x = &s_tx[1][best->unit]; const Surf *f = &L.tex[1][best->unit]; if (f->dim == 1 && x->kind != K_ANY && !find(f->img) && !big_find(f->img) && x->m[0] < 4 && x->m[1] >= 4 && x->m[2] >= 4) s_psh->p.one = 1; }    // red alone: the GPU takes it for all three
     s_psh->p.bent = s_psh->p.wide = false; if (best) { Tx *x = &s_tx[1][best->unit]; if (x->kind != K_ANY) { float lo[4], hi[4], w[4], a[4], b[4]; stats(x, lo, hi); for (int j = 0; j < 3; j++) { corner(v[j], k_white, w); corner(v[j], k_black, b0); corner(v[j], lo, a); corner(v[j], hi, b); for (int q = 0; q < 4; q++) if (fabsf(a[q] - b0[q] - (w[q] - b0[q]) * lo[q]) > .04f || fabsf(b[q] - b0[q] - (w[q] - b0[q]) * hi[q]) > .04f) s_psh->p.bent = true; else ; for (int q = 0; q < 3; q++) if (b[q] - a[q] > 2 * (hi[q] - lo[q])) s_psh->p.wide = true; } } }
     return true;
 }
@@ -377,12 +378,33 @@ static void choose_two(const PVtx *v[NH], bool alpha) {
     if (yes) { q->p.pick = c[ba]; q->p.pick2 = c[bb]; q->p.mode = bm; q->p.amode = q->p.cut ? 9 : alpha ? bam : 8; q->p.sel = sel[ba]; q->p.sel2 = sel[bb]; }
 }
 // Answers are kept per shader and set of textures: many surfaces share a shader.
-typedef struct { const void *prog; u32 key, at; Choice p; } Pick;
-static Pick s_pk[256];
+typedef struct { const void *prog; u32 key, at; Choice p; float err; u8 wait, tries; } Pick;           // err: how far off it was when new
+static Pick s_pk[256], *s_pkc;
 static Pick *pick_get(bool bl) {
     static u32 gen; if (gen != s_shgen) { memset(s_pk, 0, sizeof s_pk); gen = s_shgen; }
     u32 h = (u32)L.ps.prog ^ bl; for (int i = 0; i < s_psh->ncf; i++) if (s_psh->cf[i].type == C_TEX) for (u32 k = 0; k < s_psh->cf[i].n; k++) h = (h << 7 | h >> 25) * 31 + (u32)L.tex[1][s_psh->cf[i].t[k].unit].img;
     Pick *q = &s_pk[(h ^ h >> 9 ^ h >> 18) & 255]; if (q->prog != L.ps.prog || q->key != h) *q = (Pick){ .prog = L.ps.prog, .key = h }; return q;
+}
+// A shader's constants move on: what fitted when it was chosen (say, while a glow was off) may not
+// fit now. Every few draws a choice is held against the shader, and made again if it slipped.
+static u32 s_again;
+static bool audit(const PVtx *c, bool bl) {
+    Pick *k = s_pkc; if (!k || !k->at || !s_pick || s_gcut || s_gfa || L.tex[1][s_pick->unit].dim != 1 || k->tries > 30) return false;
+    if (k->wait) { k->wait--; return false; } float e = 0; k->wait = 13 + k->tries * 5;
+    for (int n = 0; n < 2; n++) {
+        PVtx v = c[0]; v.lit = false; v.s.par = (const float (*)[4])v.par; if (!n) for (u32 j = 0; j < s_npar; j++) for (int q = 0; q < 4; q++) v.par[j][q] = (c[0].par[j][q] + c[1].par[j][q] + c[2].par[j][q]) / 3;
+        float t1[4], t2[4] = { 0 }, r[4]; light_(&v); Tex *p1 = s_pick, *p2 = s_pick2; tsample(p1, v.u, v.v, t1); if (p2) tsample(p2, v.u2, v.v2, t2);
+        s_pick = s_pick2 = NULL; corner(&v, k_white, r); s_pick = p1; s_pick2 = p2; float w = bl ? r[3] < 1 ? r[3] : 1 : 1; int s1 = p2 ? s_psh->p.sel : s_psh->p.one, s2 = s_psh->p.sel2;
+        for (int q = 0; q < (bl ? 4 : 3); q++) {
+            float f = (q < 3 && !p2 && s_psh->p.bent && !s_gtx->aonly && s_psh->p.wide ? 4 : 2) / 255.f, a = (v.cm >> (24 - 8 * q) & 255) * f, b = (v.ca >> (24 - 8 * q) & 255) * f, x = t1[s1 ? s1 - 1 : q];
+            float m = p2 ? tmix(q == 3 ? s_psh->p.amode : s_psh->p.mode & 7, a, b, x, t2[s2 ? s2 - 1 : q]) : a * x + b, h = r[q] > 1 ? 1 : r[q]; if (m > 1) m = 1; e += fabsf(m - h) * (q < 3 ? w : 1);
+        }
+    }
+    if (k->err < 0) { k->err = e; return false; } if (e < k->err + .4f) return false;
+#ifdef PROF
+    if (s_again < 200) SYS_Report("AGAIN ps %08x: off by %.2f, was %.2f; try %d\n", (unsigned)L.ps.prog, e, k->err, k->tries);
+#endif
+    k->at = 0; k->tries++; s_again++; return true;
 }
 static const u8 k_cmp[8] = { GX_NEVER, GX_LESS, GX_EQUAL, GX_LEQUAL, GX_GREATER, GX_NEQUAL, GX_GEQUAL, GX_ALWAYS };
 static u8 k_fac(u32 m, bool src) { switch (m) { case 0: case 7: return GX_BL_ZERO; case 4: case 19: return GX_BL_SRCALPHA; case 5: case 20: return GX_BL_INVSRCALPHA; case 2: return src ? GX_BL_ONE : GX_BL_SRCCLR; case 3: return src ? GX_BL_ZERO : GX_BL_INVSRCCLR; case 8: return src ? GX_BL_DSTCLR : GX_BL_ONE; case 9: return src ? GX_BL_INVDSTCLR : GX_BL_ZERO; default: return GX_BL_ONE; } }
@@ -405,20 +427,30 @@ static void gx_draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32
         double r0 = z0 - (s_za * w0 + s_zb), r1 = z1 - (s_za * w1 + s_zb); float zr = fabsf(w1 - w0) / (fabsf(w0) + fabsf(w1)); bool other = fabs(r0) > 1e-2 * fabsf(w0) || fabs(r1) > 1e-2 * fabsf(w1) || fabs(r0 - r1) > 1e-5 * (fabsf(w0) + fabsf(w1)); if (other || zr > s_zr * 1.5f) { s_zr = zr; if (fabsf(w1 - w0) > 1e-3f * fabsf(w0)) s_za = ((double)z1 - z0) / ((double)w1 - w0); s_zb = z0 - s_za * w0; r0 = r1 = 0; s_gfit++; }
         s_ga = s_za + dz; s_gb = s_zb + (r0 + r1) / 2; }                  // the widest range so far gives the most exact formula
     // A pass over the whole picture that reads another one whole: a copy.
-    s_pick = s_pick2 = NULL; s_gcut = s_gfa = false; bool bl = L.colorc >> 8 & 1; int ns = 0; if (color) { for (int i = 0; i < s_psh->ncf; i++) if (s_psh->cf[i].type == C_TEX) ns += s_psh->cf[i].n; }
+    bool bl = L.colorc >> 8 & 1; int ns; again: s_pick = s_pick2 = NULL; s_flatby = NULL; s_gcut = s_gfa = false; ns = 0; if (color) { for (int i = 0; i < s_psh->ncf; i++) if (s_psh->cf[i].type == C_TEX) ns += s_psh->cf[i].n; }
     const PVtx *cv[3] = { &c3[0], &c3[1], &c3[2] };
-    if (ns) { Pick *k = pick_get(bl); if (!k->at || s_frame - k->at > 3600) { if (!choose(cv)) return; if (s_sure && ns > 1) {               // corners from all over the thing
+    s_pkc = NULL; if (ns) { Pick *k = s_pkc = pick_get(bl); if (!k->at || s_frame - k->at > 3600) { if (!choose(cv)) return;
+            if (s_pick && !s_psh->p.cut && !s_gorth && L.tex[1][s_pick->unit].dim == 1 && !find(L.tex[1][s_pick->unit].img) && !big_find(L.tex[1][s_pick->unit].img)) {       // how much of its texture does a triangle span?
+                float w = 0, u[3], v[3], o[4]; int n = 0; u32 mid = mode == 4 ? count / 6 * 3 : count / 2; if (mid + 3 > count) mid = 0;
+                for (int j = 0; j < 2; j++) { bool ok = true; for (u32 i = 0; i < 3 && ok; i++) { if (j) { if (ix && index_at(ix, type, mid + i) == (type == 4 ? 0xffff : L.restart)) { ok = false; break; } PVtx t = *VX(mid + i); t.s.par = (const float (*)[4])t.par; corner(&t, k_white, o); } else corner(cv[i], k_white, o); u[i] = s_pu; v[i] = s_pv_; }
+                    if (ok) { float a = fmaxf(fmaxf(u[0], u[1]), u[2]) - fminf(fminf(u[0], u[1]), u[2]), b = fmaxf(fmaxf(v[0], v[1]), v[2]) - fminf(fminf(v[0], v[1]), v[2]); w += fmaxf(a, b); n++; } }
+#ifdef PROF
+                SYS_Report("SPAN ps %08x: %.3f\n", (unsigned)L.ps.prog, n ? w / n : 0);
+#endif
+                if (n && w / n > .25f) s_flatby = s_psh->p.flat = s_pick; }
+            if (s_sure && ns > 1) {               // corners from all over the thing
                 static PVtx far[NH]; const PVtx *fv[NH]; for (int i = 0; i < NH; i++) { u32 at = count * (2 * i + 1) / (2 * NH); if (ix && index_at(ix, type, at) == (type == 4 ? 0xffff : L.restart)) at = i % 3; far[i] = *VX(at); far[i].s.par = (const float (*)[4])far[i].par; fv[i] = &far[i]; }
-                choose_two(fv, bl || L.atest & 8); } k->at = !s_sure ? 0 : s_frame ? s_frame : 1; k->p = s_psh->p; } else s_psh->p = k->p; s_pick = s_psh->p.pick; s_pick2 = s_psh->p.pick2; if (s_pick2 && (!L.tex[1][s_pick2->unit].img || !s_tx[1][s_pick2->unit].s || big_find(L.tex[1][s_pick2->unit].img) || find(L.tex[1][s_pick2->unit].img))) s_pick2 = NULL; s_gcut = s_psh->p.cut; if (s_pick && !L.tex[1][s_pick->unit].img) s_pick = NULL; }
+                choose_two(fv, bl || L.atest & 8); } k->at = !s_sure ? 0 : s_frame ? s_frame : 1; k->p = s_psh->p; k->err = -1; k->wait = 0; if (k->tries) k->p.pure = s_psh->p.pure = false; } else s_psh->p = k->p; s_pick = s_psh->p.pick; s_pick2 = s_psh->p.pick2; if (s_pick2 && (!L.tex[1][s_pick2->unit].img || !s_tx[1][s_pick2->unit].s || big_find(L.tex[1][s_pick2->unit].img) || find(L.tex[1][s_pick2->unit].img))) s_pick2 = NULL; s_gcut = s_psh->p.cut; s_flatby = s_psh->p.flat; if (s_pick && !L.tex[1][s_pick->unit].img) s_pick = NULL; }
     Big *sb = s_pick ? big_find(L.tex[1][s_pick->unit].img) : NULL; if (sb) s_pick2 = NULL;
     if (sb && count <= 6 && !bl && !depth && (sb == s_own || sb == s_same)) {
         float a[4], b[4], lx = 9, hx = -9, e = 0; for (int i = 0; i < 3; i++) { corner(cv[i], k_white, b); float u = s_pu, v = s_pv_; corner(cv[i], k_black, a); lx = fminf(lx, c3[i].p[0]); hx = fmaxf(hx, c3[i].p[0]); e += fabsf(u * 640 - c3[i].s.x) + fabsf(v * 480 - c3[i].s.y); for (int k = 0; k < 3; k++) e += 9 * (fabsf(b[k] - 1) + fabsf(a[k])); }
         if (e < 6 && lx <= -.99f && hx >= .99f) { Big *d = big_get(&L.cb[0]); TRACE("  copy %p -> %p\n", sb->key, d->key); if (d == sb) return; if (d == s_own || d == s_same) { if (d == s_own) s_own = sb; s_same = NULL; } if (s_same && s_same != d) big_keep(s_same == sb ? s_own : s_same, false); s_own = sb; s_same = d; big_new(d); s_gdraws++; return; }
     }
     if (sb && bl && sb->empty) return;                            // a see-through layer with nothing on it
-    GTex *gt = NULL; if (sb) { if (sb != s_own && sb != s_same && !big_fill(sb)) { sb->skip = false; return; } if (!big_keep(sb, true)) return; } else if (s_pick && !(gt = gt_get(s_pick->unit, gt_key(s_pick, s_pick2 ? s_psh->p.sel : 0, 0)))) s_pick = NULL; s_gtx = gt; if (!s_pick) s_pick2 = NULL;
+    GTex *gt = NULL; if (sb) { if (sb != s_own && sb != s_same && !big_fill(sb)) { sb->skip = false; return; } if (!big_keep(sb, true)) return; } else if (s_pick && !(gt = gt_get(s_pick->unit, gt_key(s_pick, s_pick2 ? s_psh->p.sel : s_psh->p.one, 0)))) s_pick = NULL; s_gtx = gt; if (!s_pick) s_pick2 = NULL;
     GTex *gt2 = NULL; if (s_pick2 && !(gt2 = gt_get(s_pick2->unit, gt_key(s_pick2, s_psh->p.sel2, 0)))) s_pick2 = NULL;
     if (s_pick2) { probes(s_psh->p.mode & 8, gt->lo, gt->hi, s_psh->p.sel, gt2->lo, gt2->hi, s_psh->p.sel2); }
+    if (!s_gorth && count > 6 && audit(c3, bl)) goto again;
     for (int i = 0; i < 18; i++) if (big_find(L.tex[1][i].img) && s_tx[1][i].ok) s_tx[1][i].ok = false;
     TRACE("  pick %d of tex %p sb %p saved %d\n", s_pick ? s_pick->unit : -1, s_pick ? L.tex[1][s_pick->unit].img : NULL, sb ? sb->key : NULL, sb ? sb->saved : -1);
     big_bind(&L.cb[0]); if (sb && !sb->saved) return; if (depth) big_depth(L.db.img);

@@ -26,8 +26,10 @@ tested on a real Wii yet: that will probably be slower, and it may not start at 
 ## New in 0.001
 
 - Fixed wrong colours (cyan rocks, wrong rings, grey-green faces) and lighting that was too dark and flat.
-- The world map draws about 15% faster: 0.64 s for a picture instead of 0.76 s.
-- 2.4 MB more RAM for games.
+- The world map shows open levels in red and locked roads see-through, as it should.
+- The world map draws about 10% faster: 0.69 s for a picture instead of 0.76 s.
+- 2.9 MB more RAM for games.
+- New compression: pages come out about 1-2% smaller, packing is 6-13% faster and unpacking 4-5% faster.
 - Large writes to the swap file are 12-27% faster. Reads are not faster.
 
 ## What you need

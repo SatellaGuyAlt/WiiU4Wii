@@ -330,7 +330,7 @@ typedef struct { const V *p; u8 neg, abs, rel; } Src;
 typedef struct { Src s[3]; V *d; u8 op, op3, n, unit, chan, last, omod, clamp, wm, exec, idx, drel; } Alu;
 typedef struct { V *d; const V *s[4]; u8 m; } Exp;            // export: destination, source of each component, components written
 typedef struct { u8 type, op, pop; u16 addr, n; Alu *a; u32 w0, w1; u8 kb[2], km[2]; u16 ka[2]; V *kc; u32 (*code)(u32); union { Tex *t; Exp *x; }; } Cf;
-typedef struct { Tex *pick, *pick2; u8 mode, amode, sel, sel2; bool cut, pure, bent, wide; } Choice;
+typedef struct { Tex *pick, *pick2, *flat; u8 mode, amode, sel, sel2, one; bool cut, pure, bent, wide; } Choice;
 typedef struct { const void *key; u32 len, sum; int st, ncf; u8 use[12]; u32 ur[8]; bool rel, konst; Cf *cf; void (*all)(void); Choice p; } Sh;       // use: pixel inputs read, xy | zw << 1; ur: uniform registers read; rel: anything indexed; konst: same answer for every pixel
 enum { C_ALU, C_TEX, C_VTX, C_EXP, C_CTL };
 static V s_R[2][160][4], s_pv[5], s_ar[4], s_out[8][4], s_par[33][4], s_poso[4];
@@ -426,7 +426,7 @@ static Sh *shader(const void *pr, u32 size, int st) {
             u32 a = pw(pr, 2 * i), b = pw(pr, 2 * i + 1), t = b >> 29 & 1; Cf *c = &s->cf[s->ncf++]; memset(c, 0, sizeof *c); c->w0 = a; c->w1 = b;
             if (t) {                                            // ALU clause
                 c->type = C_ALU; c->op = b >> 26 & 15; c->kb[0] = a >> 22 & 15; c->kb[1] = a >> 26 & 15; c->km[0] = a >> 30; c->km[1] = b & 3; c->ka[0] = (b >> 2 & 255) * 16; c->ka[1] = (b >> 10 & 255) * 16;
-                if (c->km[0] | c->km[1]) if (!(c->kc = take(64 * 16))) return NULL;
+                if (c->km[0] | c->km[1]) if (!(c->kc = take(c->km[1] ? c->km[1] == 1 ? 768 : 1024 : c->km[0] == 1 ? 256 : 512))) return NULL;
                 u32 n = 0; c->a = dec_alu(pr, a & 0x3fffff, (b >> 18 & 127) + 1, st, c->kc, &n); c->n = n; if (!c->a) return NULL; continue;
             }
             c->op = b >> 23 & 127; c->pop = b & 7; c->addr = a; c->n = ((b >> 10 & 7) | (b >> 19 & 1) << 3) + 1;
@@ -535,6 +535,16 @@ static inline void ld8(V *d, const u8 *q) { asm volatile("psq_l 0,0(%2),0,2; ps_
 // For the Wii's GPU (latte_gx.inc): one texture is only said to be black or white,
 // and where it would have been read is noted; the others are read blurred.
 static Tex *s_pick, *s_pick2; static float s_pu, s_pv_, s_pz, s_pu2, s_pv2; static const float k_ones[4] = { 1, 1, 1, 1 }, *s_raw, *s_raw2 = k_ones; static bool s_bake;
+// A triangle that spans much of a texture says little about it at its corners. The textures laid the
+// same way as the one the GPU draws (dashes, dents, gloss) then count with their average over what
+// is to be seen of that one.
+static const Tex *s_flatby; typedef struct { const u8 *img; u32 fmt, at; float m[4]; } Mean; static Mean s_mean[128];
+static const float *mean(Tx *b) {
+    const Surf *f = b->s; Mean *m = &s_mean[((u32)f->img >> 8 ^ (u32)f->img >> 15) & 127]; u32 k = f->fmt << 16 | f->flags << 24 | (f->w ^ f->h); Tx *a = &s_tx[1][s_flatby->unit]; if (!a->ok) tx_bind(1, s_flatby->unit); k ^= (u32)a->s->img >> 6; if (m->img == f->img && m->fmt == k && s_frame - m->at < 1800) return m->m;
+    m->img = f->img; m->fmt = k; m->at = s_frame; const Lv *l = &b->l[b->nlev > 2 ? 2 : b->nlev - 1], *la = &a->l[a->nlev > 2 ? 2 : a->nlev - 1]; float t[4] = { 0 }, n = 0;
+    for (int i = 0; i < 64; i++) { float q[6], w[6]; int x = (i & 7) * 2 + 1, y = (i >> 3) * 2 + 1; fetch(b, l, l->w * x / 16, l->h * y / 16, 0, q); fetch(a, la, la->w * x / 16, la->h * y / 16, 0, w); w[4] = 0; w[5] = 1; float v = w[a->m[3]] + .01f; n += v; for (int c = 0; c < 4; c++) t[c] += q[c] * v; }
+    for (int c = 0; c < 4; c++) m->m[c] = t[c] / n; return m->m;
+}
 #ifdef PROF
 static void texrun_(Tex *t); static u32 s_see;
 static void texrun(Tex *t) {
@@ -547,6 +557,10 @@ static void texrun(Tex *t) {
 #endif
     if (s_bake && s_pick2 && t->st && t->unit == s_pick2->unit && t->simple) { Tx *b = &s_tx[1][t->unit]; if (!b->ok) tx_bind(1, t->unit); if (t == s_pick2) { s_pu2 = t->r[t->in[0]].f; s_pv2 = t->r[t->in[1]].f; } V *d = t->d; for (int k = 0; k < 4; k++) { u32 e = t->out[k]; if (e < 6) d[k].f = b->m[e] < 4 ? s_raw2[e] : b->m[e] == 5; } return; }
     if (s_bake && s_pick && t->st && t->unit == s_pick->unit && t->simple) { Tx *b = &s_tx[1][t->unit]; if (!b->ok) tx_bind(1, t->unit); if (t == s_pick) { s_pu = t->r[t->in[0]].f; s_pv_ = t->r[t->in[1]].f; if (t->in[2] < 4) s_pz = t->r[t->in[2]].f; } V *d = t->d; for (int k = 0; k < 4; k++) { u32 e = t->out[k]; if (e < 6) d[k].f = b->m[e] < 4 ? s_raw[e] : b->m[e] == 5; } return; }
+    if (s_bake && s_flatby && t->st && t->simple && t->unit != s_flatby->unit && t->r == s_flatby->r && t->in[0] == s_flatby->in[0] && t->in[1] == s_flatby->in[1]) {
+        Tx *b = &s_tx[1][t->unit]; if (!b->ok) tx_bind(1, t->unit);
+        if (b->s->img && b->s->dim == 1 && b->nlev && b->kind != K_TZ && b->kind != K_TW && b->kind != K_T8) { const float *m = mean(b); V *d = t->d; for (int k = 0; k < 4; k++) { u32 e = t->out[k]; if (e < 6) d[k].f = b->m[e] < 4 ? m[b->m[e]] : b->m[e] == 5; } return; }
+    }
 #ifdef PROF
     extern u32 g_nsm; if (t->simple) g_nsm++;
 #endif
@@ -1136,7 +1150,7 @@ static void present(void) {
     if (s_ndraw && !g_latte_skip) LOG("frame %u: %u draws, %u triangles, %u pixels, %u shared, %u ms%s; bad ops %x %x %x %x; jit %u groups %u slow; vm %u faults %u disk", (unsigned)s_swaps, (unsigned)s_ndraw, (unsigned)s_ntri, (unsigned)s_npix, (unsigned)s_nshare, (unsigned)PPCTicksToMs(now - s_t0), t ? "" : " (no TV image)",
         (unsigned)s_badop[0], (unsigned)s_badop[1], (unsigned)s_badop[2], (unsigned)s_badop[3], (unsigned)s_jgroups, (unsigned)s_jslow, (unsigned)g_vm.faults, (unsigned)g_vm.disk_in);
 #ifdef PROF
-    if (s_ndraw && !g_latte_skip) { static u32 top[2]; unsigned t0, t1; u32 a = xheap_used(s_heap, &t0), b = xheap_used(s_gheap, &t1); if (a > top[0]) top[0] = a; if (b > top[1]) top[1] = b; struct mallinfo mi = mallinfo(); SYS_Report("RAM host %u KB used, %u KB taken, %u KB never; targets %u of %u KB (most %u); GX textures %u of %u KB (most %u); jit %u KB of %u; vertex arena %u\n", (unsigned)mi.uordblks >> 10, (unsigned)mi.arena >> 10, (unsigned)((u32)SYS_GetArena1Hi() - (u32)SYS_GetArena1Lo()) >> 10, (unsigned)a >> 10, (unsigned)t0 >> 10, (unsigned)top[0] >> 10, (unsigned)b >> 10, (unsigned)t1 >> 10, (unsigned)top[1] >> 10, (unsigned)((u8 *)s_jpool - (u8 *)s_jstart) >> 10, (unsigned)((u8 *)s_je0 - (u8 *)s_jstart) >> 10, (unsigned)(s_are - s_ar0) >> 10); }
+    if (s_ndraw && !g_latte_skip) { static u32 top[2]; unsigned t0, t1; u32 a = xheap_used(s_heap, &t0), b = xheap_used(s_gheap, &t1); if (a > top[0]) top[0] = a; if (b > top[1]) top[1] = b; struct mallinfo mi = mallinfo(); SYS_Report("RAM host %u KB used, %u KB taken, %u KB never; targets %u of %u KB (most %u); GX textures %u of %u KB (most %u); jit %u KB of %u; decoded %u KB of %u\n", (unsigned)mi.uordblks >> 10, (unsigned)mi.arena >> 10, (unsigned)((u32)SYS_GetArena1Hi() - (u32)SYS_GetArena1Lo()) >> 10, (unsigned)a >> 10, (unsigned)t0 >> 10, (unsigned)top[0] >> 10, (unsigned)b >> 10, (unsigned)t1 >> 10, (unsigned)top[1] >> 10, (unsigned)((u8 *)s_jpool - (u8 *)s_jstart) >> 10, (unsigned)((u8 *)s_je0 - (u8 *)s_jstart) >> 10, (unsigned)(s_arp - s_ar0) >> 10, (unsigned)(s_are - s_ar0) >> 10); }
     if (s_ndraw && !g_latte_skip) { VmStats *v = &g_vm; SYS_Report("SWAP blocks in %u single %u, out %u; pool %u, came along %u, evict %u clean %u direct %u; disk %u ms wait %u ms; tables %u KB\n", (unsigned)v->blk_in, (unsigned)v->one_in, (unsigned)v->blk_out, (unsigned)v->pool_in, (unsigned)v->ahead, (unsigned)v->evict, (unsigned)v->clean, (unsigned)v->direct, (unsigned)PPCTicksToMs(v->disk_ticks), (unsigned)PPCTicksToMs(v->wait_ticks), (unsigned)v->tables * 4); }
 #endif
 #ifdef WATCH
@@ -1284,10 +1298,10 @@ static void GX2Init_(u32 *a) {
 #ifdef WATCH
         u32 ar = 1664 * 1024, jc = 384 * 1024;                     // the check needs the decoded form
 #else
-        u32 ar = 1280 * 1024, jc = 768 * 1024;
+        u32 ar = (g_vm_low2size ? 704 : 1280) * 1024, jc = 768 * 1024;
 #endif
          s_ar0 = s_arp = g_tex.base; s_are = s_ar0 + ar; s_jpool = s_jstart = (u32 *)s_are; s_je0 = s_jstart + jc / 4; s_heap = xheap_create((u8 *)g_tex.base + ar + jc, g_tex.size - ar - jc); for (int i = 0; i < 256; i++) { s_dec[i] = powf(i / 255.f, 2.2f); s_unit[i] = i / 255.f; s_sunit[i] = (s8)i / 127.f; } for (u32 k = 0; k < 5; k++) for (u32 i = 0; i < 8; i++) { Surf f = { .w = 8, .h = 8, .pitch = 8, .tile = 2 }; s_tilx[k][i] = texel_off(&f, i, 0, 0, 8 << k); s_tily[k][i] = texel_off(&f, 0, i, 0, 8 << k); } for (int i = 0; i <= 1024; i++) s_enc[i] = clamp255(powf(i / 1024.f, 1 / 2.2f)); for (int i = 0; i < 64; i++) s_e2[i] = exp2f(i / 64.f); for (int i = 0; i < 128; i++) s_l2[i] = log2f(1 + i / 128.f); }
-    GX2SetDefaultState_(); LOG("software GPU ready, %u KB for render targets", (unsigned)(g_tex.size - 2048 * 1024) >> 10);
+    GX2SetDefaultState_(); LOG("software GPU ready, %u KB for render targets", (unsigned)(g_tex.size - ((u8 *)s_je0 - s_ar0)) >> 10);
 }
 static void GX2Invalidate_(u32 m, void *p, u32 n) { if (m & 0x42) gt_wrote(p, n); if (m & 0x42) for (int i = 0; i < 512; i++) if ((u32)s_bc[i].key - (u32)p < n) s_bc[i].key = NULL; }
 static void none(void) {}

@@ -17,23 +17,24 @@ typedef u32 __attribute__((aligned(1), may_alias)) w32; typedef u16 __attribute_
 #define HASH(w) ((w) * 2654435761u >> 22)
 #endif
 #ifndef SLACK
-#define SLACK 200
+#define SLACK 60
 #endif
 uint32_t cpage_pack(const void *page, void *dst, uint32_t limit, uint16_t *hash) {
     const u8 *const in = page, *p = in, *const end = in + CPAGE_SIZE;
     u8 *o = (u8 *)dst + 4, *fp = dst, *const stop = (u8 *)dst + limit; const u8 *const slack = (u8 *)dst + SLACK;
-    u32 flags = 1, prev = 0;                                // a 1 above the tags so far
+    u32 flags = 1, prev = 0, ld = 4;                                // a 1 above the tags so far
     const u32 k80 = 0x00800000, k100 = 0x01000000;
     for (int i = 0; i < 1024; i++) hash[i] = 0;
     while (p < end) {
         u32 x = R32(p), t;
         u32 h = HASH(x); const u8 *q = in + hash[h]; hash[h] = p - in;
         if (R32(q) == x && q < p) {
-            const u8 *b = p + 4; u32 d = p - q; q += 4;
+            const u8 *b = p + 4, *r = p - ld; u32 d = p - q; q += 4;
+            if (R32(r) == x && !(p + 16 <= end && R32(r + 4) == R32(p + 4) && R32(r + 8) == R32(p + 8) && R32(r + 12) == R32(p + 12))) { t = 15; goto word; }
             while (b < end && R32(q) == R32(b)) b += 4, q += 4;
             u32 n = (b - p) >> 2;
             if (n > 1 || (x + 0x80 >= 0x100 && (x << 16 || x + k80 >= k100))) {   // else it is one byte as it is
-                p = b; prev = R32(b - 4);
+                p = b; prev = R32(b - 4); ld = d;
                 if (n < 64) { W16(o, (n - 1) << 10 | d >> 2); o += 2; } else { W16(o, 63 << 10 | d >> 2); W16(o + 2, n - 64); o += 4; }
                 t = 11; goto tag;
             }
@@ -51,6 +52,7 @@ uint32_t cpage_pack(const void *page, void *dst, uint32_t limit, uint16_t *hash)
             else if ((e & 0xffff) < 0x100) { *o++ = e - 0x80; t += 2; }
             else { W16(o, l); o += 2; }
         }
+    word:
         prev = x; p += 4;
     tag:
         u32 full = flags >> 28; flags = flags << 4 | t;
@@ -65,15 +67,16 @@ uint32_t cpage_pack(const void *page, void *dst, uint32_t limit, uint16_t *hash)
 }
 
 void *cpage_unpack(const void *src, void *page) {
-    const u8 *s = src; u8 *d = page; u32 prev = 0;
+    const u8 *s = src; u8 *d = page; u32 prev = 0, ld = 4;
     for (;;) for (u32 f = R32(s), k = (s += 4, 0); k < 8; k++, f <<= 4) {
         u32 t = f >> 28, hc, lc, h, l;
         if (t == 11) {
-            u32 m = R16(s), n = (m >> 10) + 1, o = (m & 1023) * 4; s += 2; if (!o) return d;
+            u32 m = R16(s), n = (m >> 10) + 1, o = (m & 1023) * 4; s += 2; if (!o) return d; ld = o;
             if (n == 64) n += R16(s), s += 2;
             while (n--) { prev = R32(d - o); W32(d, prev); d += 4; }
             continue;
         }
+        if (t == 15) { prev = R32(d - ld); W32(d, prev); d += 4; continue; }
         hc = t >> 2; lc = t & 3;
         #define HALF(c, p) ((c) == 0 ? (s += 2, R16(s - 2)) : (c) == 1 ? (u32)(int8_t)*s++ : (c) == 2 ? (p) + (int8_t)*s++ : 0)
         h = HALF(hc, prev >> 16); l = HALF(lc, prev); prev = h << 16 | (l & 0xffff); W32(d, prev); d += 4;

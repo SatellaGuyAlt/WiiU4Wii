@@ -83,7 +83,12 @@ int main(int argc, char **argv) {
     u32 img = rpx_image_size(&g_title); Module m; bool big = g_title.retail;     // big: MEM1 and the foreground bucket go to paged memory
     bool ok = img && take(&lo, hi, &g_image, img) && (big || (take(&lo, hi, &g_mem1, 0x200000) && take(&lo, hi, &g_fg, 0x40000)));
     if (ok) { lo = (lo + 0xfff) & ~0xfff; u32 tx = (hi - lo) & ~31, cap = 8 << 20; if (tx > cap + 0x100000) { g_spare = (Region){ (void *)(lo + cap), tx - cap }; tx = cap; } g_tex = (Region){ (void *)lo, tx }; g_mem2 = (Region){ (void *)((lo2 + 0xfff) & ~0xfff), (hi2 & ~0xfff) - ((lo2 + 0xfff) & ~0xfff) }; }
-    if (ok && big && g_opt.gx && g_mem2.size > 40 << 20) { g_mem2.size -= GPU_MEM; g_gpu = (Region){ (u8 *)g_mem2.base + g_mem2.size, GPU_MEM }; }
+    if (ok && big && g_opt.gx && g_mem2.size > 40 << 20) { g_mem2.size -= GPU_MEM; g_gpu = (Region){ (u8 *)g_mem2.base + g_mem2.size, GPU_MEM };
+#ifdef ARMBOOT
+        #define LOW2 ((512u << 10) + 64)                        // compiled shaders take less than the software renderer's budget: packed pages go here
+        if (g_next && g_opt.swap != SWAP_OFF && g_tex.size > (6u << 20) + LOW2 / 2) { g_tex.size -= LOW2; g_vm_low2 = (u8 *)g_tex.base + g_tex.size; g_vm_low2size = LOW2; }
+#endif
+    }
     more_memory();
     LOG("image %uK, MEM1 heap %uK, texture cache %uK, MEM2 heap %uK, %s %uK", (unsigned)g_image.size >> 10, (unsigned)g_mem1.size >> 10, (unsigned)g_tex.size >> 10, (unsigned)g_mem2.size >> 10, g_spare_paged ? "swap window" : "spare MEM1", (unsigned)g_spare.size >> 10);
     if (big && !g_mem1.size) { LOG("retail titles need a swap file"); ok = false; }

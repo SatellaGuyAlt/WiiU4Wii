@@ -14,7 +14,8 @@ extern u32 g_vm_size;                              // bytes in the window, 0 = o
 // ram: memory for tables, page frames and the pool. ext/n: the swap file's
 // place on disk `dev`; n = 0 runs from the pool alone, with a window that
 // always fits. Returns the size of the window.
-extern u8 *g_vm_low; extern u32 g_vm_lowsize;     // optional piece of MEM1 for the tables, so that all of `ram` goes to pages
+extern u8 *g_vm_low; extern u32 g_vm_lowsize; extern u8 *g_vm_low2; extern u32 g_vm_low2size;   // low2: another, for packed pages
+                                                // optional piece of MEM1 for the tables, so that all of `ram` goes to pages
 extern bool g_vm_sparse;                          // window may be larger than the swap file: most of it is never touched
 u32  vm_init(void *ram, u32 size, u32 want, int dev, const VmExtent *ext, int n);
 // The 48 MB below the window can be plain MEM2 (block-mapped, never paged), so

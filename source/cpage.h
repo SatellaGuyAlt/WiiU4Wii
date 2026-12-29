@@ -1,4 +1,4 @@
-// CPAGE 2: a compressor for 4 KB pages of Broadway memory.
+// CPAGE 3: a compressor for 4 KB pages of Broadway memory.
 //
 // Everything is in 32-bit words, so a page takes about half the steps of
 // version 1, which worked in halfwords. The stream is groups of a flag word
@@ -13,6 +13,7 @@
 //       10 DD  12 PR  13 PS  14 PD
 //   tag 11  match: 2 bytes, length-1 in 6 bits, distance in words in 10 bits;
 //           length field 63: 2 more bytes, words beyond 64. Distance 0: end of page
+//   tag 15  nothing: one word, from the distance of the last match
 // The unpacker turns a tag into the address of its handler and has the next one in
 // LR before it handles the data of this one; bdnzlr then counts the token and jumps.
 // Both ways are assembly on the console; cpage.c is the same thing for a PC.
