@@ -4,23 +4,24 @@ Runs Wii U software on an original Wii. The Wii U's main CPU is from the same Po
 the Wii's, so game code runs natively instead of being interpreted; the operating system, the
 other two CPU cores and the graphics chip are emulated.
 
-**Version 0.000: an early experiment. It has never been tested on a real Wii.** Everything below was
+**Alpha 0.000: an early experiment. It has never been tested on a real Wii.** Everything below was
 measured in the Dolphin emulator (with ironic, a Starlet emulator). A real Wii will
 probably be slower, and it may not start at all.
 
 Downloads: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases). Project post:
 [r/wii](https://www.reddit.com/r/wii/comments/1ywlxqx/wii_u_hypervisor_for_the_wii/).
 
-## How fast is it?
+## FPS
 
-| In Dolphin, on the Wii's own clock | New pictures per second | Game logic, frames per second |
-|---|---|---|
-| Homebrew (Dynamismal, Space Game) | about 60 | about 60 |
-| New Super Mario Bros. U, level Acorn Plains-1 | **about 1.4** | about 39 of 60 |
-| New Super Mario Bros. U, world map | **about 0.5** | about 28 of 60 |
+| Game | FPS |
+|---|---|
+| Dynamismal (homebrew) | **60** |
+| Space Game (homebrew) | **60** |
+| New Super Mario Bros. U, first level | **1.4** |
+| New Super Mario Bros. U, world map | **0.5** |
 
-So homebrew is playable in the emulator. The retail game gets into a level and can be steered,
-but it is a slide show and **not playable**.
+Measured in the Dolphin emulator. A real Wii will probably be slower.
+Homebrew is playable there, New Super Mario Bros. U is not.
 
 ## What you need
 
