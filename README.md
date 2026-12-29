@@ -227,9 +227,5 @@ the interpreter.
 - For homebrew, GX2 covers what SDL2's 2D renderer uses. Custom shaders and 3D
   only work through the software GPU, which is for unpacked retail titles.
 - No networking, no Wii U Pro Controller.
-- Space Game's current source draws no stars or enemies (upstream swapped its
-  0..1 random function for C's `rand()`); `patches/space-game-rand.patch` fixes it.
-
-Games are not included and keep their own licences.
 
 `starlet/` contains code from [mini](https://github.com/fail0verflow/mini), GPL v2 (`starlet/COPYING`).
