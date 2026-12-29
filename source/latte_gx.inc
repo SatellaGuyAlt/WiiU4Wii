@@ -216,7 +216,8 @@ static void light_(PVtx *v) {
         for (int k = 0; k < 4; k++) solve(k == 3 ? s_psh->p.amode : m, x, y, k, s_psh->p.sel ? s_psh->p.sel - 1 : k, s_psh->p.sel2 ? s_psh->p.sel2 - 1 : k, &a[k], &b[k]);
         if (s_gcut) a[3] = 1; if (s_gfa) a[3] = s_gconst; if (s_gfa || s_psh->p.amode >= 8) b[3] = a[3]; for (int i = 0; i < 4; i++) { a[i] *= .5f; b[i] *= .5f; } v->cm = pack(a); v->ca = pack(b); return;
     } bool bent = s_pick && s_psh->p.bent && s_gtx && !s_gtx->aonly && !s_gcut; float k = bent && s_psh->p.wide ? 4 : 2; s_pu = s_pv_ = s_pz = 0; corner(v, bent ? s_gtx->hi : k_white, b); v->u = s_pu; v->v = s_pv_; v->layer = s_pick && L.tex[1][s_pick->unit].dim == 5 && s_pz > 0 ? (int)(s_pz + .5f) : 0; if (v->layer && v->layer >= L.tex[1][s_pick->unit].depth) v->layer = 0;
-    if (s_pick && s_psh->p.pure && !s_gcut) memset(a, 0, 16); else if (s_pick) { corner(v, bent ? s_gtx->lo : k_black, a); if (s_gcut) { a[3] = 0; b[3] = 1; } } else { memcpy(a, b, 16); memset(b, 0, 16); goto out; }
+    if (s_pick && s_psh->p.pure && !s_gcut && !bent) memset(a, 0, 16);     // bent: `a` is for the dark end of the texture, not for black
+    else if (s_pick) { corner(v, bent ? s_gtx->lo : k_black, a); if (s_gcut) { a[3] = 0; b[3] = 1; } } else { memcpy(a, b, 16); memset(b, 0, 16); goto out; }
     if (bent) { for (int i = 0; i < 4; i++) { int c = s_gtx->fmt == GX_TF_I8 ? 0 : i; float l = s_gtx->lo[c], h = s_gtx->hi[c], m = (l + h) / 2, o = (a[i] + b[i]) / 2; b[i] = (b[i] - a[i]) / (h - l); if (b[i] < 0) b[i] = 0; if (b[i] > (i < 3 ? k : 2)) b[i] = i < 3 ? k : 2; a[i] = o - b[i] * m; if (a[i] < 0) { a[i] = 0; b[i] = o / m; } } }
     else for (int i = 0; i < 4; i++) { b[i] = (b[i] - a[i]); if (b[i] < 0) { a[i] += b[i] * .5f; b[i] = 0; } }
     out: for (int i = 0; i < 4; i++) { float f = i < 3 ? 1 / k : .5f; a[i] *= f; b[i] *= f; } if (s_gfa) { a[3] = s_gconst * .5f; b[3] = 0; } v->cm = pack(b); v->ca = pack(a);
@@ -252,9 +253,17 @@ static void verify(PVtx *v) {                                   // the shader it
     if (e > .15f || n % 9700 == 0) { told++; float X[4], Y[4]; two(v, s_psh->p.mode & 7, X, Y); SYS_Report("OFF %p u%d.%d u%d.%d mode %d: t1 %.2f %.2f %.2f t2 %.2f %.2f %.2f %.2f; real %.2f %.2f %.2f, given both %.2f %.2f %.2f, model %.2f %.2f %.2f; X %.2f %.2f %.2f Y %.2f %.2f %.2f\n", L.ps.prog, p->unit, s_psh->p.sel, q->unit, s_psh->p.sel2, s_psh->p.mode, t1[0], t1[1], t1[2], t2[0], t2[1], t2[2], t2[3], r[0], r[1], r[2], same[0], same[1], same[2], m[0], m[1], m[2], X[0], X[1], X[2], Y[0], Y[1], Y[2]); }
 }
 #endif
+#ifdef PROF
+static void verify1(PVtx *v) {                                  // the same for one texture: sums by shader, real against drawn
+    static struct { u32 ps, n; float r[3], m[3], e; } w[40]; static u32 fr, say, c; if (fr != s_frame) { fr = s_frame; if (++say % 6 == 0) { for (int i = 0; i < 40; i++) if (w[i].n > 8) SYS_Report("ONE %08x n%u: real %.3f %.3f %.3f drawn %.3f %.3f %.3f, off %.3f\n", (unsigned)w[i].ps, (unsigned)w[i].n, w[i].r[0] / w[i].n, w[i].r[1] / w[i].n, w[i].r[2] / w[i].n, w[i].m[0] / w[i].n, w[i].m[1] / w[i].n, w[i].m[2] / w[i].n, w[i].e / w[i].n / 3); memset(w, 0, sizeof w); } }
+    if (++c % 11 || !s_pick || !s_gtx || s_gtx->aonly || L.tex[1][s_pick->unit].dim != 1) return; Tex *p = s_pick; PVtx x = *v; x.lit = false; light_(&x); float t[4], r[4]; tsample(p, x.u, x.v, t); s_pick = NULL; corner(v, k_white, r); s_pick = p;
+    float k = s_psh->p.bent && !s_gcut && s_psh->p.wide ? 4 : 2; int i = 0; while (i < 39 && w[i].ps && w[i].ps != (u32)L.ps.prog) i++; w[i].ps = (u32)L.ps.prog; w[i].n++;
+    for (int q = 0; q < 3; q++) { float m = ((x.cm >> (24 - 8 * q) & 255) * t[s_gtx->fmt == GX_TF_I8 ? 0 : q] + (x.ca >> (24 - 8 * q) & 255)) * k / 255, o = r[q] > 1 ? 1 : r[q]; if (m > 1) m = 1; w[i].r[q] += o; w[i].m[q] += m; w[i].e += fabsf(o - m); }
+}
+#endif
 static void light(PVtx *v) {
 #ifdef PROF
-    if (!v->lit && s_pick2) verify(v);
+    if (!v->lit && s_pick2) verify(v); else if (!v->lit) verify1(v);
 #endif
     if (v->lit) return; if (!s_ckey) { light_(v); return; }
     u32 h = (s_ckey ^ v->idx) * 0x9E3779B1, tag = (s_ckey * 0x85EBCA6B ^ v->idx * 0x01000193) & ~255u, in = 0; Cc *a = &s_cc[(h >> 19) * 4], *c = NULL; for (int i = 0; i < 4; i++) if ((a[i].tag ^ tag) < 256) { c = &a[i]; break; }
