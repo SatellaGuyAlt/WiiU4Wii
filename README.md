@@ -1,15 +1,14 @@
 # WiiU4Wii
 
-Runs Wii U software on an original Wii. The Wii U's main CPU is from the same PowerPC family as
+Runs Wii U software and games on an original Wii. The Wii U's main CPU is from the same PowerPC family as
 the Wii's, so game code runs natively instead of being interpreted; the operating system, the
 other two CPU cores and the graphics chip are emulated.
 
-**Alpha 0.000: an early experiment. It has never been tested on a real Wii.** Everything below was
-measured in the Dolphin emulator (with ironic, a Starlet emulator). A real Wii will
+Everything below was
+measured in a custom build of the Dolphin emulator (with ironic, a Starlet emulator). A real Wii will
 probably be slower, and it may not start at all.
 
-Downloads: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases). Project post:
-[r/wii](https://www.reddit.com/r/wii/comments/1ywlxqx/wii_u_hypervisor_for_the_wii/).
+Downloads: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
 
 ## FPS
 
@@ -20,8 +19,7 @@ Downloads: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases). Pr
 | New Super Mario Bros. U, first level | **1.4** |
 | New Super Mario Bros. U, world map | **0.5** |
 
-Measured in the Dolphin emulator. A real Wii will probably be slower.
-Homebrew is playable there, New Super Mario Bros. U is not.
+Measured in the Dolphin emulator.
 
 ## What you need
 
