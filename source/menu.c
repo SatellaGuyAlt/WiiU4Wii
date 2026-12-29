@@ -185,7 +185,12 @@ static void swap_screen(void) {                        // device, size, make
 // ---- options of one title ---------------------------------------------------------
 static const char *const PAGE[] = { "GENERAL", "GRAPHICS", "MEMORY", "CORE" };
 #define NPAGE 4
-static const int NROW[NPAGE] = { 2, 5, 1, 2 };
+#ifdef SOFTDRAW
+#define SOFT 1
+#else
+#define SOFT 0
+#endif
+static const int NROW[NPAGE] = { 2, 2 + 3 * SOFT, 1, 2 };
 static int s_page;                                    // kept when B on the controls screen comes back here
 static const int EVERY[] = { 0, 1, 2, 5, 10, 30, 60, 300 }, WIDTH[] = { 432, 320, 216 };
 static const char *const SWAP[] = { "OFF", "AUTO", "FORCE (FOR TESTS)" }, *const ONOFF[] = { "OFF", "ON" };
@@ -201,12 +206,16 @@ static int options(const char *name, bool own) {
             say(WHITE "\n    VIDEO          : %s, 640x480, not widened\n", g_prog ? "480p" : "480i");
             break;
         case 1:
+#ifdef SOFTDRAW
             value(1, "3D DRAWING", g_opt.gx ? "WII GPU (FASTER)" : "SOFTWARE", "SOFTWARE if a title looks wrong");
-            snprintf(b, sizeof b, !g_opt.every ? "AUTO" : g_opt.every == 1 ? "EVERY FRAME" : "1 FRAME IN %d", g_opt.every); value(2, "DRAW", b, "the game runs on in between");
-            value(3, "RESOLUTION", g_opt.width >= 432 ? "427x240 (BEST)" : g_opt.width >= 320 ? "320x180" : "213x120 (FASTEST)", g_opt.gx ? "of shadows and reflections" : "smaller = faster");
+#endif
+            snprintf(b, sizeof b, !g_opt.every ? "AUTO" : g_opt.every == 1 ? "EVERY FRAME" : "1 FRAME IN %d", g_opt.every); value(1 + SOFT, "DRAW", b, "the game runs on in between");
+            value(2 + SOFT, "RESOLUTION", g_opt.width >= 432 ? "427x240 (BEST)" : g_opt.width >= 320 ? "320x180" : "213x120 (FASTEST)", "of shadows and reflections");
+#ifdef SOFTDRAW
             value(4, "SHADING", g_opt.shade == 0 ? "EVERY PIXEL (BEST)" : g_opt.shade == 1 ? "2x1 (FASTER)" : "2x2 (FASTEST)", "3D surfaces only, edges stay");
             value(5, "EDGE SMOOTHING", ONOFF[g_opt.aa], "the game's own FXAA, slow");
-            say(WHITE "\n    Only for titles with shaders (retail games). SHADING and\n    EDGE SMOOTHING only matter with 3D DRAWING: SOFTWARE.\n");
+#endif
+            say(WHITE "\n    Only for titles with shaders (retail games).\n");
             break;
         case 2:
             value(1, "SWAP", SWAP[g_opt.swap], "AUTO: what does not fit in RAM");
@@ -228,14 +237,16 @@ static int options(const char *name, bool own) {
         if ((k & K_A) && !s_sel) return NEXT;
         if (!(k & (K_LEFT | K_RIGHT)) || !s_sel) continue;
         int by = k & K_LEFT ? -1 : 1;
-        switch (s_page * 10 + s_sel) {
+        switch (s_page * 10 + s_sel + (s_page == 1 && !SOFT)) {
         case 1: g_opt.drc = !g_opt.drc; break;
         case 2: g_opt.fps = !g_opt.fps; break;
+#ifdef SOFTDRAW
         case 11: g_opt.gx = !g_opt.gx; break;
-        case 12: g_opt.every = EVERY[turn(find(EVERY, 8, g_opt.every), 8, by)]; break;
-        case 13: g_opt.width = WIDTH[turn(find(WIDTH, 3, g_opt.width), 3, by)]; break;
         case 14: g_opt.shade = turn(g_opt.shade, 3, by); break;
         case 15: g_opt.aa = !g_opt.aa; break;
+#endif
+        case 12: g_opt.every = EVERY[turn(find(EVERY, 8, g_opt.every), 8, by)]; break;
+        case 13: g_opt.width = WIDTH[turn(find(WIDTH, 3, g_opt.width), 3, by)]; break;
         case 21: g_opt.swap = turn(g_opt.swap, 3, by); break;
         case 31: g_opt.fast = !g_opt.fast; break;
         case 32: g_opt.catchup = !g_opt.catchup; break;

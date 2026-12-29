@@ -16,8 +16,8 @@ Current version: **alpha 0.001**. Download: [Releases](https://github.com/geotic
 | Game | FPS | State |
 |---|---|---|
 | Dynamismal (homebrew) | **60** | playable |
-| Space Game (homebrew) | **60** | playable |
-| New Super Mario Bros. U, first level | **1.4** | runs, too slow to play |
+| Space Game (homebrew) | **30** | playable |
+| New Super Mario Bros. U, first level | **1.8** | runs, too slow to play |
 | New Super Mario Bros. U, world map | **0.5** | runs, too slow to play |
 
 Measured in a custom build of the Dolphin emulator (with ironic, a Starlet emulator). It has not been
@@ -29,6 +29,7 @@ tested on a real Wii yet: that will probably be slower, and it may not start at 
 - The world map shows open levels in red and locked roads see-through, as it should.
 - The world map draws about 10% faster: 0.69 s for a picture instead of 0.76 s.
 - 2.9 MB more RAM for games.
+- The slow software drawing option is gone: retail games are always drawn by the Wii's GPU (shadows and reflections are still worked out on the CPU).
 - New compression: pages come out about 1-2% smaller, packing is 6-13% faster and unpacking 4-5% faster.
 - Large writes to the swap file are 12-27% faster. Reads are not faster.
 
@@ -68,9 +69,8 @@ Kept for each title. The defaults are fine for most.
 
 | Option | |
 |---|---|
-| 3D DRAWING | Wii GPU (faster, 640x480), or software if a title looks wrong |
 | DRAW | how often a picture is drawn; the game goes on in between |
-| RESOLUTION, SHADING, EDGE SMOOTHING | for software drawing |
+| RESOLUTION | of shadows and reflections |
 | SWAP | off, auto or force |
 | CATCH UP | a title that is late does not also wait for the TV |
 | SHOW FPS | game frames per second, including those that are not drawn |
@@ -99,6 +99,7 @@ Needs devkitPPC, devkitARM, libogc 3, libfat, ppc-zlib and the wut headers.
 
     make bootmii    # ppcboot.elf + starlet/armboot.bin
     make            # boot.dol: for the Homebrew Channel, with Wii Remotes, homebrew only
+    make bootmii SOFTDRAW=1    # development: adds software drawing, a slow reference picture (make clean first)
 
 Tests are in `tests/`, the emulator setup in `tools/pair`.
 

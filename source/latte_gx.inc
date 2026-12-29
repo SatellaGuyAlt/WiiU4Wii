@@ -9,7 +9,7 @@ typedef struct { const u8 *key; u16 w, h; u32 ver, pulled, used; void *save; u32
 // pend: cleared to clr, but not in the frame buffer yet; read: someone looked at the saved copy; skip: nobody did last time, so do not make one
 static Big s_big[6]; static Big *s_own, *s_same;               // what the frame buffer holds; another one with the same content
 static const u8 *s_edb; static struct { const u8 *key; float z; bool todo; } s_zc[4]; static u32 s_gver, s_gdraws, s_gverts, s_gtris, s_gbad; static u64 s_gtex, s_gpull;
-static bool big_ok(const Surf *s) { return g_opt.gx && s->img && s->w >= 960 && s->h >= 540 && s->w * 9 == s->h * 16; }
+static bool big_ok(const Surf *s) { return USE_GX && s->img && s->w >= 960 && s->h >= 540 && s->w * 9 == s->h * 16; }
 static Big *big_find(const void *k) { for (int i = 0; i < 6; i++) if (k && s_big[i].key == k) return &s_big[i]; return NULL; }
 typedef struct { const u8 *img; u32 ver, map, used, size; u16 w, h, gw, gh, z; u8 fmt, mips, sfmt; bool stale, check, aonly; float lo[4], hi[4]; u32 sum; void *gx; } GTex;
 #define NGT 192

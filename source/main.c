@@ -77,13 +77,13 @@ int main(int argc, char **argv) {
 
 #ifdef ARMBOOT
     #define LOW (600u << 10)                              // of the 3 MB, never needed once a title runs: the swap's tables
-    if (g_title.retail && g_opt.gx && (u32)SYS_GetArena1Lo() + LOW + 0x30000 < lo) { SYS_SetArena1Hi((void *)(lo - LOW)); g_vm_low = (u8 *)lo - LOW; g_vm_lowsize = LOW; }
+    if (g_title.retail && USE_GX && (u32)SYS_GetArena1Lo() + LOW + 0x30000 < lo) { SYS_SetArena1Hi((void *)(lo - LOW)); g_vm_low = (u8 *)lo - LOW; g_vm_lowsize = LOW; }
     LOG("host memory: %u KB left", (unsigned)((u32)SYS_GetArena1Hi() - (u32)SYS_GetArena1Lo()) >> 10);
 #endif
     u32 img = rpx_image_size(&g_title); Module m; bool big = g_title.retail;     // big: MEM1 and the foreground bucket go to paged memory
     bool ok = img && take(&lo, hi, &g_image, img) && (big || (take(&lo, hi, &g_mem1, 0x200000) && take(&lo, hi, &g_fg, 0x40000)));
     if (ok) { lo = (lo + 0xfff) & ~0xfff; u32 tx = (hi - lo) & ~31, cap = 8 << 20; if (tx > cap + 0x100000) { g_spare = (Region){ (void *)(lo + cap), tx - cap }; tx = cap; } g_tex = (Region){ (void *)lo, tx }; g_mem2 = (Region){ (void *)((lo2 + 0xfff) & ~0xfff), (hi2 & ~0xfff) - ((lo2 + 0xfff) & ~0xfff) }; }
-    if (ok && big && g_opt.gx && g_mem2.size > 40 << 20) { g_mem2.size -= GPU_MEM; g_gpu = (Region){ (u8 *)g_mem2.base + g_mem2.size, GPU_MEM };
+    if (ok && big && USE_GX && g_mem2.size > 40 << 20) { g_mem2.size -= GPU_MEM; g_gpu = (Region){ (u8 *)g_mem2.base + g_mem2.size, GPU_MEM };
 #ifdef ARMBOOT
         #define LOW2 ((512u << 10) + 64)                        // compiled shaders take less than the software renderer's budget: packed pages go here
         if (g_next && g_opt.swap != SWAP_OFF && g_tex.size > (6u << 20) + LOW2 / 2) { g_tex.size -= LOW2; g_vm_low2 = (u8 *)g_tex.base + g_tex.size; g_vm_low2size = LOW2; }

@@ -122,14 +122,14 @@ static Target *target(const Surf *s, bool depth) {
     Target *t = find(s->img);
     if (t && (t->w != s->w || t->h != s->h || t->depth != depth || t->wide != wide)) { xheap_free(s_heap, t->px); t->px = NULL; t = NULL; }
     if (!t) {
-        u32 div = 1; while (s->w / div > g_opt.width) div++; if (g_opt.gx && !depth && !wide && s->img != s_scan && s->w * 9 == s->h * 16) while (s->w / div > 160) div++;      // glow, made from the GPU's picture
-        if ((g_opt.shade == 2 || g_opt.gx) && !depth && s->w == s->h && s->w >= 32 && s->w <= 64) div = 2;       // lighting maps: smooth, and there are a hundred of them
+        u32 div = 1; while (s->w / div > g_opt.width) div++; if (USE_GX && !depth && !wide && s->img != s_scan && s->w * 9 == s->h * 16) while (s->w / div > 160) div++;      // glow, made from the GPU's picture
+        if ((SHADE == 2 || USE_GX) && !depth && s->w == s->h && s->w >= 32 && s->w <= 64) div = 2;       // lighting maps: smooth, and there are a hundred of them
         u32 sw = (s->w + div - 1) / div, sh = (s->h + div - 1) / div; void *p = NULL;
         for (;;) {
             Target *old = NULL, *fr = NULL;
             for (int i = 0; i < NTG; i++) { Target *q = &s_tg[i]; if (!q->px) fr = q; else if (q->key != s->img && q->key != s_scan && (!old || q->used < old->used)) old = q; }
             if (fr && (p = xheap_alloc(s_heap, sw * sh * (wide ? 8 : 4), 32))) { t = fr; break; }
-            if (fr && (tg_stale(s->img) || lm_drop(false) || (g_opt.gx && !g_gpu.size && gt_oldest()) || lm_drop(true))) continue;
+            if (fr && (tg_stale(s->img) || lm_drop(false) || (USE_GX && !g_gpu.size && gt_oldest()) || lm_drop(true))) continue;
             if (!old) { LOG("no room for a %ux%u target", (unsigned)sw, (unsigned)sh); return NULL; }
             xheap_free(s_heap, old->px); old->px = NULL;
         }
@@ -245,7 +245,7 @@ static Tx *tx_bind(int st, u32 u) {
     Tx *x = &s_tx[st][u]; const Surf *s = &L.tex[st][u]; memset(x, 0, sizeof *x); x->ok = true; x->s = s; if (!s->img) return x;
     for (int i = 0; i < 4; i++) { u32 m = s->map >> (24 - 8 * i) & 7; x->m[i] = m < 4 ? m : m == 5 ? 5 : 4; } x->m[4] = 4; x->m[5] = 5;
     x->nlev = 1; x->l[0].img = s->img; x->l[0].w = s->w; x->l[0].h = s->h ? s->h : 1; x->tu = x->tv = 1; x->tab = s->flags & 4 ? s_dec : s->flags & 2 ? s_sunit : s_unit; x->tabw = s->flags & 2 ? s_sunit : s_unit;
-    Target *t = g_opt.gx ? big_pull(s) : NULL; if (!t) t = find(s->img);
+    Target *t = USE_GX ? big_pull(s) : NULL; if (!t) t = find(s->img);
     if (t && t->sw) { t->used = ++s_skipd; x->t = t; used(s->img, s->w, true); x->kind = t->depth ? K_TZ : t->wide ? K_TW : K_T8; x->tab = s->flags & 4 ? s_dec : s_unit; x->tabw = s_unit; x->l[0].w = t->sw; x->l[0].h = t->sh; x->tu = t->sw / (float)s->w; x->tv = t->sh / (float)s->h; }
     else if (padonly(s->img, s->w)) used(s->img, s->w, true);                // left undrawn, wrongly: draw it from now on
     else if (s->tile > 1 && s->tile != 16 && s->depth != 0xffff && (bc(s->fmt) || s->fmt == 0x1a || s->fmt == 1 || s->fmt == 7)) {
@@ -967,13 +967,13 @@ static void draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 in
 static const u8 *s_luma, *s_luma2;                                    // brightness picture FXAA read last frame, this frame
 static bool plain_copy(Target *m, const void *ix, u32 type, u32 count, u32 base) {
     if (m != s_ct[0] || s_nct != 1 || s_dt || L.colorc >> 8 & 1 || (L.mask & 15) != 15 || L.atest & 8 || (L.colorc >> 4 & 7) == 1 || s_x0 || s_y0 || s_x1 != (int)m->sw || s_y1 != (int)m->sh || (count != 3 && count != 6)) return false;
-    if (!g_opt.aa && s_luma && m->key == s_luma && L.cb[0].fmt == 1) return true;
+    if (!USE_AA && s_luma && m->key == s_luma && L.cb[0].fmt == 1) return true;
     const Tex *t = NULL; int nt = 0, na = 0; bool fx = false; const Exp *x = NULL;
     for (int i = 0; i < s_psh->ncf; i++) { const Cf *c = &s_psh->cf[i]; if (c->type == C_VTX) return false; na += c->type == C_ALU;
         if (c->type == C_EXP && c->x[0].d) x = &c->x[0];
         if (c->type == C_TEX) for (u32 k = 0; k < c->n; k++, nt++) { const Tex *q = &c->t[k]; const Surf *f = &L.tex[1][q->unit]; if (q->op == 15 && f->fmt == 1 && f->w == m->w && f->h == m->h) { fx = true; s_luma2 = f->img; } else if (!t) t = q; } }
     if (!t || !t->simple || !t->ident) return false;
-    if (fx ? g_opt.aa || nt != 6 : nt != 1 || na || !x || x->m != 15 || x->s[0] != t->d || x->s[1] != t->d + 1 || x->s[2] != t->d + 2 || x->s[3] != t->d + 3) return false;
+    if (fx ? USE_AA || nt != 6 : nt != 1 || na || !x || x->m != 15 || x->s[0] != t->d || x->s[1] != t->d + 1 || x->s[2] != t->d + 2 || x->s[3] != t->d + 3) return false;
     Tx *b = &s_tx[1][t->unit]; if (!b->ok) tx_bind(1, t->unit); const Target *q = b->t; const Surf *f = &L.tex[1][t->unit];
     if (!q || q == m || !b->ident || q->wide != m->wide || q->depth || q->sw != m->sw || q->sh != m->sh || q->w != m->w || q->h != m->h || !(f->flags & 4) != !s_srgb[0]) return false;
     if (!fx) {                                                        // corner to corner?
@@ -1042,7 +1042,7 @@ static void draw_(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 i
     if (count > 6 && s_dt && (L.depthc & 6) == 6 && s_ct[0]) s_solid++;
     s_const = s_psh->konst; s_constok = s_nothing = false;
     // Not for 2D (nothing to test depth against), small targets (shadows, glow), or depth alone.
-    s_coarse = g_opt.shade && s_dt && L.depthc & 2 && (L.depthc >> 4 & 7) != 7 && s_ct[0] && m->w >= 960 ? g_opt.shade : 0; if (s_coarse == 2 && s_nct > 1) s_coarse = 1;
+    s_coarse = SHADE && s_dt && L.depthc & 2 && (L.depthc >> 4 & 7) != 7 && s_ct[0] && m->w >= 960 ? SHADE : 0; if (s_coarse == 2 && s_nct > 1) s_coarse = 1;
     blend_setup(); s_npar = L.ps.in0 & 63; if (s_npar > 12) s_npar = 12;
     for (u32 i = 0; i < s_npar; i++) { u32 c = L.ps.in[i]; s_parsrc[i] = 32; s_flat[i] = c >> 10 & 1; memset(s_par[32], 0, 16); for (u32 k = 0; k < 32 && k < L.vs.outn; k++) if (L.vs.outid[k] == (c & 255)) { s_parsrc[i] = k; break; } }
     if (big) {
@@ -1103,13 +1103,13 @@ static void draw_(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 i
 
 // ---- running commands ---------------------------------------------------------------------
 static void clear(const Surf *s, const float *c) {
-    if (g_latte_skip && g_opt.gx) return; if (big_ok(s)) { if (s->fmt != 1) big_clear(s, c); return; }
+    if (g_latte_skip && USE_GX) return; if (big_ok(s)) { if (s->fmt != 1) big_clear(s, c); return; }
     Target *t = target(s, false); if (!t) return; u32 n = t->sw * t->sh; put(t, 0, c, s->flags & 4);
     if (t->wide) { u64 v = *(u64 *)t->px, *d = t->px; for (u32 i = 0; i < n; i++) d[i] = v; } else { u32 v = *(u32 *)t->px, *d = t->px; for (u32 i = 0; i < n; i++) d[i] = v; }
 }
 static void copy_surf(const Surf *s, const Surf *d) {
     // In a picture left out, only copies of what was not drawn are left out: others may be made once and be needed for good.
-    if (g_opt.gx) { if (g_latte_skip && (big_find(s->img) || find(s->img) || big_ok(d))) return; if (big_ok(d)) { Big *a = big_find(s->img); if (a && a != big_find(d->img) && (a == s_own || a == s_same || a->pend || a->saved)) { big_keep(a, true); Big *b = big_get(d); big_bind(d); if (a->saved) big_show(a); b->ver = ++s_gver; } return; } if (big_ok(s) && !big_pull(s)) return; }
+    if (USE_GX) { if (g_latte_skip && (big_find(s->img) || find(s->img) || big_ok(d))) return; if (big_ok(d)) { Big *a = big_find(s->img); if (a && a != big_find(d->img) && (a == s_own || a == s_same || a->pend || a->saved)) { big_keep(a, true); Big *b = big_get(d); big_bind(d); if (a->saved) big_show(a); b->ver = ++s_gver; } return; } if (big_ok(s) && !big_pull(s)) return; }
     Target *a = find(s->img); if (!a) {                              // real pixels
         if (s->w != d->w || s->h != d->h || bits(s->fmt) != bits(d->fmt)) return; u32 bp = bits(s->fmt), w = s->w, h = s->h; if (bc(s->fmt)) { w = (w + 3) / 4; h = (h + 3) / 4; }
         for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) memcpy((u8 *)d->img + texel_off(d, x, y, 0, bp), s->img + texel_off(s, x, y, 0, bp), bp / 8);
@@ -1175,7 +1175,7 @@ static void present(void) {
     g_latte_skip = (g_opt.every ? ++count < g_opt.every : now - end < cost && now - end < PPCMsToTicks(4000)) || (g_opt.every != 1 && flat && now - last < PPCMsToTicks(2000) && now - last < 8 * cost && now - key > PPCMsToTicks(3000)); if (!g_latte_skip) count = 0;
     if (!drawn) { g_frames++; s_t0 = PPCGetTickCount(); return; }
     s_pic[1] = s_pic[0]; s_pic[0] = s_skipd; used_next(); s_luma = s_luma2; s_luma2 = NULL;
-    Big *big = g_opt.gx ? big_find(s_scan) : NULL; if (big && !(big == s_own || big == s_same) && !big_fill(big)) big = NULL;
+    Big *big = USE_GX ? big_find(s_scan) : NULL; if (big && !(big == s_own || big == s_same) && !big_fill(big)) big = NULL;
     if (big) { if (big != s_own && big != s_same) big_show(big); GX_SetZCompLoc(GX_TRUE); GX_SetColorUpdate(GX_TRUE); s_gsync = s_skipd; video_present(true); }
     else if (t && !t->depth) { if (s_own) big_keep(s_own, false); if (s_same) big_keep(s_same, false); s_own = s_same = NULL; s_edb = NULL;
         u32 w = (t->sw + 3) & ~3, h = (t->sh + 3) & ~3; if (w != gw || h != gh) { static bool ours; if (ours) xheap_free(s_heap, gx); else free(gx); gx = memalign(32, w * h * 4); if ((ours = !gx)) gx = xheap_alloc(s_heap, w * h * 4, 32); if (!gx) { ours = false; gw = 0; goto shown; } gw = w; gh = h; }

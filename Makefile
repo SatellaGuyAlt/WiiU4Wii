@@ -14,6 +14,9 @@ endif
 ifdef PROF
 CFLAGS += -DPROF
 endif
+ifdef SOFTDRAW
+CFLAGS += -DSOFTDRAW                   # development: also draw retail titles in software, to compare with
+endif
 LIBS := -L$(DEVKITPRO)/libogc/lib/wii -L$(DEVKITPRO)/portlibs/ppc/lib -lwiiuse -lbte -lfat -lz -logc -lm
 OBJ  := $(patsubst source/%.c,build/%.o,$(wildcard source/*.c)) $(patsubst source/%.S,build/%.o,$(wildcard source/*.S))
 

@@ -4,7 +4,9 @@
 //   swap=auto|off|force   use /wiiu/swap.bin when memory runs out / never / for every allocation (testing)
 //   fast=1|0              translate shaders to PowerPC code, keep fonts across unchanged sizes, reuse textures
 //   draw=N                titles with shaders: draw one frame in N, 0: as time allows (the game's logic runs for all of them)
-//   width=N               software GPU: widest picture it draws (432, 320 or 216)
+//   width=N               widest shadow or reflection (432, 320 or 216)
+// Only in development builds (make SOFTDRAW=1):
+//   gx=0                  draw everything in software
 //   shade=0|1|2           software GPU: every pixel, 2x1 or 2x2 pixels of a 3D triangle share a shader run
 //   aa=0|1                software GPU: run the title's own edge smoothing (FXAA) too; slow
 //   drc fps ab dpad catchup = 0|1    as in the menu
@@ -13,13 +15,21 @@
 #include <ogc/cache.h>
 #include <sys/stat.h>
 #include "opt.h"
-Options g_opt = { .swap = SWAP_AUTO, .fast = true, .every = 0, .width = 432, .shade = 1, .gx = true, .catchup = true }, g_opt_all;
+Options g_opt = { .swap = SWAP_AUTO, .fast = true, .every = 0, .width = 432, .catchup = true,
+#ifdef SOFTDRAW
+    .shade = 1, .gx = true
+#endif
+}, g_opt_all;
 bool g_store_usb, g_swap_sd;
 static Options s_was; static bool s_own;
 static char s_root[8];
 static const struct { const char *name; bool *v; } BOOLS[] = {
-    { "fast", &g_opt.fast }, { "aa", &g_opt.aa }, { "drc", &g_opt.drc }, { "fps", &g_opt.fps },
-    { "ab", &g_opt.ab }, { "dpad", &g_opt.dpad }, { "catchup", &g_opt.catchup } };
+    { "fast", &g_opt.fast }, { "drc", &g_opt.drc }, { "fps", &g_opt.fps },
+    { "ab", &g_opt.ab }, { "dpad", &g_opt.dpad }, { "catchup", &g_opt.catchup },
+#ifdef SOFTDRAW
+    { "aa", &g_opt.aa }, { "gx", &g_opt.gx }
+#endif
+};
 static bool rd_cfg(const char *path) {
     FILE *f = fopen(path, "r"); char l[80]; if (!f) return false;
     while (fgets(l, sizeof l, f)) {
@@ -28,8 +38,9 @@ static bool rd_cfg(const char *path) {
         bool old = !strcmp(l, "drawevery");               // up to 0.7, where 30 was what everybody had
         if (old || !strcmp(l, "draw")) { g_opt.every = atoi(v); if (g_opt.every < 0 || (old && g_opt.every == 30)) g_opt.every = 0; }
         if (!strcmp(l, "width")) { g_opt.width = atoi(v); if (g_opt.width < 64 || g_opt.width > 432) g_opt.width = 432; }
-        if (!strcmp(l, "gx")) g_opt.gx = atoi(v);
+#ifdef SOFTDRAW
         if (!strcmp(l, "shade")) { g_opt.shade = atoi(v); if (g_opt.shade < 0 || g_opt.shade > 2) g_opt.shade = 1; }
+#endif
         if (!strcmp(l, "storage")) g_store_usb = *v == 'u';
         if (!strcmp(l, "swapdisk")) g_swap_sd = *v == 's';
         for (int i = 0; i < sizeof BOOLS / sizeof *BOOLS; i++) if (!strcmp(l, BOOLS[i].name)) *BOOLS[i].v = *v == '1';
@@ -38,7 +49,10 @@ static bool rd_cfg(const char *path) {
 }
 static bool wr_cfg(const char *path, bool menu) {
     FILE *f = fopen(path, "w"); if (!f) return false;
-    fprintf(f, "swap=%s\ndraw=%d\nwidth=%d\ngx=%d\nshade=%d\n", g_opt.swap == SWAP_OFF ? "off" : g_opt.swap == SWAP_FORCE ? "force" : "auto", g_opt.every, g_opt.width, g_opt.gx, g_opt.shade);
+    fprintf(f, "swap=%s\ndraw=%d\nwidth=%d\n", g_opt.swap == SWAP_OFF ? "off" : g_opt.swap == SWAP_FORCE ? "force" : "auto", g_opt.every, g_opt.width);
+#ifdef SOFTDRAW
+    fprintf(f, "shade=%d\n", g_opt.shade);
+#endif
     for (int i = 0; i < sizeof BOOLS / sizeof *BOOLS; i++) fprintf(f, "%s=%d\n", BOOLS[i].name, *BOOLS[i].v);
     if (menu) fprintf(f, "storage=%s\nswapdisk=%s\n", g_store_usb ? "usb" : "sd", g_swap_sd ? "sd" : "usb");
     return !fclose(f);
