@@ -70,7 +70,15 @@ static void pte_drop(u32 pg) {
 }
 static void pte_set(u32 pg) {
     u32 *g = pteg(pg), *e = NULL; for (int i = 0; i < 8; i++) if (!(g[i * 2] >> 31)) { e = g + i * 2; break; }
-    if (!e) { static u32 r; e = g + (r++ & 7) * 2; u32 vs = e[0] >> 7 & 0xffffff; pte_drop((vs - 4) << 16 | (e[0] & 63) << 10 | (((u32)(g - s_htab) >> 4 ^ vs) & 1023)); }   // full group: push one out
+    for (int k = 0; !e; k++) {                           // full group: push one out, but never a stack: a fault there could not be handled
+        if (k == 8) die("page table full"); static u32 r; u32 *v = g + (r++ & 7) * 2, vs = v[0] >> 7 & 0xffffff, q = (vs - 4) << 16 | (v[0] & 63) << 10 | (((u32)(g - s_htab) >> 4 ^ vs) & 1023);
+        if (s_pinned[PAGE(q)->frame - 1] & 1) {
+#ifdef PROF
+            static u32 n; SYS_Report("PTE kept: stack page %08x, time %u\n", (unsigned)(VM_BASE + q * PG), (unsigned)++n);
+#endif
+            continue; }
+        pte_drop(q); e = v;
+    }
     e[1] = phys(FR(PAGE(pg)->frame - 1u)) | 0x100 | 2; __asm__ volatile("eieio"); e[0] = PTE0(pg); __asm__ volatile("sync");
 }
 
