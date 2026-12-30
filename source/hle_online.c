@@ -19,7 +19,7 @@ static const char *ntoa(void) { return "0.0.0.0"; }
 static const char *empty(void) { return ""; }
 static s64 cal2ticks(const OSCalendarTime *c) {
     struct tm m = { .tm_sec = c->tm_sec, .tm_min = c->tm_min, .tm_hour = c->tm_hour, .tm_mday = c->tm_mday, .tm_mon = c->tm_mon, .tm_year = c->tm_year - 1900 };
-    return (s64)(mktime(&m) - 946684800) * 60750000 + (s64)c->tm_msec * 60750;
+    return (s64)(mktime(&m) - 946684800) * (g_tbms * 1000) + (s64)c->tm_msec * g_tbms;
 }
 
 // zlib's work memory comes from the title's heap: there is little outside it.

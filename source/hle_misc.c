@@ -20,7 +20,7 @@
 // The guest derives its tick rate from OSGetSystemInfo, so reporting the Wii's
 // real clocks lets it use the time base unscaled.
 static OSSystemInfo s_info = { .busClockSpeed = 243000000, .coreClockSpeed = 729000000 };
-static OSSystemInfo *OSGetSystemInfo_(void) { return &s_info; }
+static OSSystemInfo *OSGetSystemInfo_(void) { s_info.busClockSpeed = g_tbms * 4000; s_info.coreClockSpeed = g_tbms * 12000; return &s_info; }
 #ifdef CORES
 void stat_time(void);
 #else
@@ -29,7 +29,7 @@ void stat_time(void);
 static OSTime OSGetSystemTime_(void) { stat_time(); return PPCGetTickCount(); }
 static OSTime OSGetTime_(void) {
     static s64 base;
-    if (!base) base = (s64)(time(NULL) - 946684800) * 60750000 - (s64)PPCGetTickCount();     // epoch 2000
+    if (!base) base = (s64)(time(NULL) - 946684800) * (g_tbms * 1000) - (s64)PPCGetTickCount();     // epoch 2000
     return base + (s64)PPCGetTickCount();
 }
 // ---- debug / process -------------------------------------------------------
@@ -154,9 +154,9 @@ static void *ident(void *p) { return p; }
 static void DCZeroRange_(void *p, u32 n) { u32 a = (u32)p & ~31, e = ((u32)p + n + 31) & ~31; g_set((void *)a, 0, e - a); }
 static int ENVGet_(const char *n, char *o, u32 l) { if (o && l) *o = 0; return -1; }
 static void OSTicksToCalendarTime_(OSTime t, OSCalendarTime *c) {
-    time_t s = t / 60750000 + 946684800; struct tm m; gmtime_r(&s, &m); memset(c, 0, sizeof *c);
+    time_t s = t / (g_tbms * 1000) + 946684800; struct tm m; gmtime_r(&s, &m); memset(c, 0, sizeof *c);
     c->tm_sec = m.tm_sec; c->tm_min = m.tm_min; c->tm_hour = m.tm_hour; c->tm_mday = m.tm_mday; c->tm_mon = m.tm_mon; c->tm_year = m.tm_year + 1900; c->tm_wday = m.tm_wday; c->tm_yday = m.tm_yday;
-    c->tm_msec = t % 60750000 / 60750;
+    c->tm_msec = t % (g_tbms * 1000) / g_tbms;
 }
 static void OSConsoleWrite_(const char *s, u32 n) { LOG("console: %.*s", (int)n, s); }
 static int bspver(u32 *v) { *v = 0x25100028; return 0; }

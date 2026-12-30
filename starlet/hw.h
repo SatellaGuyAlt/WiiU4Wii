@@ -36,5 +36,8 @@ bool usb_init(void);
 int boot_ppc(Disk *d);          // load /bootmii/ppcboot.elf and start Broadway
 int map_swap(Disk *d, volatile u32 *out, u32 max);
 void ppc_hold(void);
-static inline u32 ticks(void) { return read32(HW_TIMER); }  // 1.898 MHz
-#define MS 1898
+static inline u32 ticks(void) { return read32(HW_TIMER); }  // 1.898 MHz unless overclocked
+extern u32 g_ms;                // ticks of it in a millisecond
+#define MS g_ms
+extern u32 g_bus;               // system clock in Hz
+u32 overclock(void);

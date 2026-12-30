@@ -41,7 +41,7 @@ void app_leave(void) {
 extern Region g_image, g_text;
 static u32 take(u32 *lo, u32 hi, Region *r, u32 size) { *lo = (*lo + 0xfff) & ~0xfff; if (*lo + size > hi) return 0; r->base = (void *)*lo; r->size = size; *lo += size; return 1; }
 
-#define GPU_MEM (5 << 20)                             // textures and kept geometry for the GPU, when it draws a retail title
+#define GPU_MEM (13 << 19)                           // textures and kept geometry for the GPU, when it draws a retail title
 int main(int argc, char **argv) {
     // Claim guest memory before the C library's heap grows into it. MEM1 keeps
     // the executable image, "MEM1" and the texture cache; all of MEM2 becomes

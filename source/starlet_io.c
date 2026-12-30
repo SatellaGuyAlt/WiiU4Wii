@@ -1,6 +1,8 @@
 // ARMBOOT build: everything libogc normally asks IOS for. Disk I/O goes to our
 // own Starlet firmware through the mailbox; the rest answers "not available".
 // Defining these symbols here keeps libogc's IOS client out of the link.
+#include <gctypes.h>
+u32 g_tbms = 60750;
 #ifdef ARMBOOT
 #include <gccore.h>
 #include <string.h>
@@ -88,7 +90,8 @@ void *__myArena2Hi = (void *)(0x94000000 - 0x8000);     // ...to the firmware's 
 void __SYS_PreInit(void) {                              // the low memory IOS and the apploader fill in
     memset((void *)0x80003100, 0, 0x100);
     *(vu32 *)0x80000028 = 0x01800000; *(vu32 *)0x8000002C = 0x00000023;
-    *(vu32 *)0x800000F0 = 0x01800000; *(vu32 *)0x800000F8 = 243000000; *(vu32 *)0x800000FC = 729000000;
+    *(vu32 *)0x800000F0 = 0x01800000; g_tbms = *(vu32 *)0x800000F8 == 315000000 ? 78750 : 60750;           // the firmware says so if it overclocked
+    *(vu32 *)0x800000F8 = g_tbms * 4000; *(vu32 *)0x800000FC = g_tbms * 12000;
     *(vu32 *)0x80003118 = 0x04000000;
     // Broadway leaves reset with its clock at 0, and libogc's pad code takes
     // "within 50 ms of 0" to mean a probe is already under way: start at 1 s.

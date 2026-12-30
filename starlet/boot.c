@@ -97,6 +97,7 @@ int boot_ppc(Disk *d) {
         if (b.p[i].p_filesz && !load(c, b.p[i].p_offset, b.p[i].p_filesz, at)) return -7;
         memset((void *)(at + b.p[i].p_filesz), 0, b.p[i].p_memsz - b.p[i].p_filesz);
     }
+    write32(0xF8, g_bus);                                    // Broadway cannot tell by itself
     dc_flushall();
     con_printf("boot: %s:/bootmii/ppcboot.elf entry %08x\n", d->name, entry);
     ppc_start(entry);

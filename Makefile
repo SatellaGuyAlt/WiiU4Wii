@@ -3,7 +3,7 @@ DEVKITPRO ?= /opt/devkitpro
 DEVKITPPC ?= $(DEVKITPRO)/devkitPPC
 CC   := $(DEVKITPPC)/bin/powerpc-eabi-gcc
 ARCH := -mrvl -mcpu=750 -meabi -mhard-float
-CFLAGS := -O2 -g -std=gnu17 -Wall -Wno-misleading-indentation -DGEKKO $(ARCH) -MMD \
+CFLAGS := -include source/clock.h -O2 -g -std=gnu17 -Wall -Wno-misleading-indentation -DGEKKO $(ARCH) -MMD \
           -I$(DEVKITPRO)/libogc/include -I$(DEVKITPRO)/portlibs/ppc/include -isystem $(DEVKITPRO)/wut/include
 ifdef WATCH
 CFLAGS += -DWATCH
@@ -12,6 +12,9 @@ ifdef CORES
 CFLAGS += -DCORES
 endif
 CFLAGS += $(DEF)                        # e.g. DEF=-DPOOL=1048576, to try something
+ifdef X
+CFLAGS += -D$(X)
+endif
 ifdef PROF
 CFLAGS += -DPROF
 endif

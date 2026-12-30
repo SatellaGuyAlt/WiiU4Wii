@@ -24,7 +24,7 @@ unsigned xheap_used(void *heap, unsigned *total);
 typedef union { float f; u32 u; s32 i; } V;
 typedef struct { const u8 *img; u16 w, h, pitch, depth; u8 dim, tile, fmt, aa; u16 flags, swz; u32 map; } Surf;     // 6 words
 enum { NOP, CB, DB, TEX, SMP, UBLK, UREG, ABUF, SHVS, SHPS, SHFS, SHGS, VIEW, SCIS, DEPTHC, BLENDC, COLORC, ALPHAC, POLYC, MASKC, BCOL, SMASK, POLYO, CLEAR, CLEARD, DRAW, DRAWI, CALL, COPYS, SCAN, RESTART, CTX, NOPS };
-typedef struct { const void *key; u32 w, h, div, sw, sh, used, sum; bool depth, wide; void *px; u32 ver; u8 lazy; } Target;     // sum: fingerprint of the one draw that made it
+typedef struct { const void *key; u32 w, h, div, sw, sh, used, sum; bool depth, wide; void *px; u32 ver; u8 lazy; bool whole, hold; u8 run; u32 pic, seen; s16 bx[4]; } Target;      // bx: the part drawn on since version `seen`, which the GPU has; whole: all of it     // sum: fingerprint of the one draw that made it
 static struct {
     Surf cb[8], db, tex[2][18]; u32 smp[2][18][3]; const u8 *ub[2][16]; u32 ublen[2][16]; V ur[2][256][4];
     struct { const u8 *p; u32 size, stride; } ab[16];
@@ -94,7 +94,7 @@ static u32 texel_off(const Surf *s, u32 x, u32 y, u32 z, u32 bpp) {      // byte
     u32 mt = (x >> 5) + (pitch >> 5) * (y >> 4), tot = el + ((mt * (bpp * 64) + z * (pitch * h * bpp / 8)) >> 3);
     return (bp >> 1) << 9 | (bp & 1) << 8 | (tot & 255) | (tot & ~255u) << 3;
 }
-static bool s_slow;
+static bool s_slow; static u32 s_npic;         // pictures drawn
 static Target *find(const void *k) { for (int i = 0; i < NTG; i++) if (s_tg[i].px && s_tg[i].key == k) return &s_tg[i]; return NULL; }
 // Finished lighting maps, by the fingerprint of the draw that made them. A title makes
 // a hundred or more for each picture, in a few buffers that take turns, and most are
@@ -121,6 +121,11 @@ static bool lm_swap(u32 was, u32 want, Target *t) {
 static bool tg_stale(const void *but) { Target *o = NULL; for (int i = 0; i < NTG; i++) { Target *q = &s_tg[i]; if (q->px && q->key != but && q->key != s_scan && q->used <= s_pic[1] && (!o || q->used < o->used)) o = q; } if (!o) return false; xheap_free(s_heap, o->px); o->px = NULL; return true; }
 static bool gt_oldest(void); static Target *big_pull(const Surf *s); static void big_decode(Target *t);
 static inline const u8 *px8(const Target *t) { if (t->lazy) big_decode((Target *)t); return t->px; }      // a picture of the GPU is only decoded when a value of it is asked for
+// Glow, sheets of little moving pictures: what is drawn anew in every picture is drawn in every other one.
+static bool held(const Surf *s) {
+    Target *t = s->img ? find(s->img) : NULL; if (!t || (t->depth && !s_slow) || t->w != s->w || t->h != s->h || (t->w <= 64 && t->h <= 64)) return false;
+    if (t->pic != s_npic) { t->run = t->pic + 1 == s_npic ? t->run < 200 ? t->run + 1 : t->run : 0; t->pic = s_npic; t->hold = t->run > 5 && s_npic & 1; } return t->hold;
+}
 static Target *target(const Surf *s, bool depth) {
     if (!s->img || !s->w || !s->h) return NULL;
     bool wide = !depth && (bits(s->fmt) == 64 || bits(s->fmt) == 128 || s->fmt == 0x10 || s->fmt == 0x16 || s->fmt == 0xe || s->fmt == 6);
@@ -141,7 +146,7 @@ static Target *target(const Surf *s, bool depth) {
         *t = (Target){ s->img, s->w, s->h, div, sw, sh, 0, 0, depth, wide, p }; memset(p, 0, sw * sh * (wide ? 8 : 4));
         if (depth) for (u32 i = 0; i < sw * sh; i++) ((float *)p)[i] = 1;
     }
-    t->used = ++s_skipd; t->sum = 0; t->ver = s_skipd; return t;
+    t->used = ++s_skipd; t->sum = 0; t->ver = s_skipd; t->whole = true; return t;
 }
 // What small textures hold, as one number, until the title says it wrote there.
 static struct { const u8 *p; u32 n, sum; } s_ts[64];
@@ -344,9 +349,9 @@ typedef struct { const V *p; u8 neg, abs, rel; } Src;
 #define INGPR(p_, st_) ((u32)((p_) - &s_R[st_][0][0]) < 640)
 typedef struct { Src s[3]; V *d; u8 op, op3, n, unit, chan, last, omod, clamp, wm, exec, idx, drel; } Alu;
 typedef struct { V *d; const V *s[4]; u8 m; } Exp;            // export: destination, source of each component, components written
-typedef struct { u8 type, op, pop; u16 addr, n; Alu *a; u32 w0, w1; u8 kb[2], km[2]; u16 ka[2]; V *kc; u32 (*code)(u32); union { Tex *t; Exp *x; }; } Cf;
+typedef struct { u8 type, op, pop; bool nof; u16 addr, n; Alu *a; u32 w0, w1; u8 kb[2], km[2]; u16 ka[2]; V *kc; u32 (*code)(u32); union { Tex *t; Exp *x; }; } Cf;
 typedef struct { Tex *pick, *pick2, *flat; u8 mode, amode, sel, sel2, one; bool cut, pure, bent, wide; } Choice;
-typedef struct { const void *key; u32 len, sum; int st, ncf; u8 use[12]; u32 ur[8]; bool rel, konst; Cf *cf; void (*all)(void); Choice p; } Sh;       // use: pixel inputs read, xy | zw << 1; ur: uniform registers read; rel: anything indexed; konst: same answer for every pixel
+typedef struct { const void *key; u32 len, sum; int st, ncf; u8 use[12]; u32 ur[8]; bool rel, konst; Cf *cf; void (*all)(void); Choice p; bool fork; u8 nw; u32 way[6]; void (*wfn[6])(void); void (*pos)(void), (*wpos[6])(void); u32 preg, wreg[6]; } Sh;       // pos: only the position, from the inputs in preg (one bit each).       // fork: it branches, but only on uniforms: compiled for each way through       // use: pixel inputs read, xy | zw << 1; ur: uniform registers read; rel: anything indexed; konst: same answer for every pixel
 enum { C_ALU, C_TEX, C_VTX, C_EXP, C_CTL };
 static V s_R[2][160][4], s_pv[5], s_ar[4], s_out[8][4], s_par[33][4], s_poso[4];
 static const V k_const[8] = { { .f = 0 }, { .f = 1 }, { .u = 1 }, { .i = -1 }, { .f = .5f } };
@@ -426,7 +431,7 @@ static void live(const Sh *s, int me) {                           // which regis
         if (c->type == C_EXP) for (u32 k = 0; k < c->n; k++) for (int j = 0; j < 4; j++) if (c->x[k].d) LIVE(c->x[k].s[j]);
     }
 }
-static void (*jitall(Sh *s))(void);
+static void (*jitall(Sh *s))(void); static bool forks(const Sh *s); static void (*posonly(const Sh *s, const u8 *on, int n, u32 *reg))(void);
 static u32 s_shgen;                                             // shaders were built or moved: pointers into them are void
 static Sh *shader(const void *pr, u32 size, int st) {
     u32 h = ((u32)pr >> 8) % NSH, sum = size;
@@ -461,9 +466,12 @@ static Sh *shader(const void *pr, u32 size, int st) {
         }
         reads(s); memset(s->ur, 0, sizeof s->ur); s->rel = false;
         for (int i = 0; i < s->ncf; i++) if (s->cf[i].type == C_ALU) for (u32 k = 0; k < s->cf[i].n; k++) for (int j = 0; j < s->cf[i].a[k].n; j++) { const Src *q = &s->cf[i].a[k].s[j]; u32 x = q->p - &L.ur[st][0][0]; if (q->rel) s->rel = true; if (x < 1024) s->ur[x >> 7] |= 1u << (x >> 2 & 31); }
-        s->all = g_opt.fast ? jitall(s) : NULL;
+        s->fork = false; s->nw = 0; s->all = g_opt.fast ? jitall(s) : NULL; s->fork = g_opt.fast && !s->all && forks(s); s->pos = NULL; if (s->all && !st && s->ncf <= 256) { static u8 on[256]; for (int i = 0; i < s->ncf; i++) on[i] = i; s->pos = posonly(s, on, s->ncf, &s->preg); }
+#ifdef PROF
+        if (!s->all) SYS_Report("FORK %p st %d size %u: %s\n", pr, st, (unsigned)size, s->fork ? "yes" : "no");
+#endif
         bool code = g_opt.fast;
-#ifndef WATCH
+#if !defined WATCH && !defined WAYCHECK
         if (!s->all)
 #endif
         if (g_opt.fast) for (int i = 0; i < s->ncf; i++) if (s->cf[i].type == C_ALU) { live(s, i); if (!(s->cf[i].code = jit(s->cf[i].a, s->cf[i].n, st))) code = false; }
@@ -619,11 +627,6 @@ static void texrun(Tex *t) {
 }
 #include "latte_jit.inc"
 static void attr_fetch(const u8 *p, u32 fmt, V *o);
-static void bind_sh(Sh *s) {                                             // uniform blocks are little-endian: copy what each clause locks
-    for (int i = 0; i < s->ncf; i++) { Cf *c = &s->cf[i]; if (!c->kc) continue;
-        for (int k = 0; k < 2; k++) if (c->km[k]) { const u8 *b = L.ub[s->st][c->kb[k]]; u32 off = c->ka[k] * 16, n = c->km[k] == 1 ? 64 : 128, len = L.ublen[s->st][c->kb[k]];
-            for (u32 j = 0; j < n; j++) c->kc[k * 128 + j].u = b && off + j * 4 < len ? l32(b + off + j * 4) : 0; } }
-}
 #ifdef WATCH       // debug builds run the first few passes of every compiled clause both ways
 static u32 s_jcheck, s_jbad;
 static bool checked(const Sh *sh, Cf *c, bool act) { int st = sh->st; live(sh, c - sh->cf);
@@ -645,6 +648,76 @@ static struct { const void *k; u32 px, sm, cl, in, info, n; u64 t; } s_ps[128]; 
 #define RUN(c, act) ((c)->code ? (bool)jrun((c)->code, act) : alu((c)->a, (c)->n, act))
 #endif
 #endif
+// Shaders for figures ask how many bones a corner has, and that is a uniform: the same for all of a
+// draw. So the way through is found once a draw, and each way is compiled as if it had no branches.
+#ifdef PROF
+#define WHYF(n) SYS_Report("  no fork: %d at step %d (op %d addr %x)\n", n, i, c->op, c->type == C_ALU ? (unsigned)c->w0 & 0x3fffff : c->addr)
+#else
+#define WHYF(n) (void)0
+#endif
+static bool forks(const Sh *s) {
+    const V *R = &s_R[s->st][0][0]; bool any = false;
+    for (int i = 0; i < s->ncf; i++) { Cf *c = &s->cf[i]; c->nof = false;
+        if (c->type == C_CTL && c->op && c->op != 19 && (c->op < 10 || c->op > 14 || c->op == 12)) { WHYF(1); c->nof = true; } if (c->type != C_ALU) continue; if (c->op < 8 || c->op > 11) { WHYF(2); c->nof = true; continue; }
+        static u32 k[20]; memset(k, 0, sizeof k); u32 pk = 0;                   // registers of this clause that come of uniforms alone; and PV, PS
+        for (const Alu *g = c->a, *e = c->a + c->n; g < e; ) {
+            const Alu *l = g; while (!l->last) l++; u32 fix = 0;
+            for (const Alu *q = g; q <= l; q++) { bool f = !q->drel; if (q->drel) { WHYF(3); c->nof = true; }
+                for (int j = 0; j < q->n; j++) { const V *p = q->s[j].p; u32 x = p - R, v = p - s_pv; if (q->s[j].rel) { if (INGPR(p, s->st)) { WHYF(4); c->nof = true; } f = false; } else if (x < 640) f = f && k[x >> 5] >> (x & 31) & 1; else if (v < 5) f = f && pk >> v & 1; else if ((u32)(p - s_ar) < 4 || (u32)(p - &s_R[0][0][0]) < 1280) f = false; }
+                if (!q->op3 && q->exec & 1) { if (!f || l + 1 != e) { WHYF(f ? 6 : 5); c->nof = true; } else any = true; } if (f) fix |= 1 << q->unit; }
+            for (const Alu *q = g; q <= l; q++) if (q->wm) { u32 x = q->d - R; if (x < 640) { if (fix >> q->unit & 1) k[x >> 5] |= 1u << (x & 31); else k[x >> 5] &= ~(1u << (x & 31)); } }
+            pk = fix; g = l + 1; }
+    }
+    return any;
+}
+// The position alone, for corners whose colours are known: all that does not lead to it is taken out.
+// `on`: the n steps that are gone through.
+static void (*posonly(const Sh *s, const u8 *on, int n, u32 *reg))(void) {
+    static Cf cf[256]; static Exp ex[4]; u8 *top = s_are; Sh t = *s; int ne = 0; if (n > 256) return NULL; t.cf = cf; t.ncf = n; const V *R = &s_R[s->st][0][0]; u32 lv[20] = { 0 }; void (*fn)(void) = NULL;
+    #define ON(p) do { u32 z_ = (p) - R; if (z_ < 640) lv[z_ >> 5] |= 1u << (z_ & 31); } while (0)
+    #define OFF(p) do { u32 z_ = (p) - R; if (z_ < 640) lv[z_ >> 5] &= ~(1u << (z_ & 31)); } while (0)
+    #define ISON(p) ({ u32 z_ = (p) - R; z_ < 640 && lv[z_ >> 5] >> (z_ & 31) & 1; })
+    for (int i = n - 1; i >= 0; i--) { Cf *c = &cf[i]; *c = s->cf[on[i]];
+        if (c->type == C_EXP) { Exp *x = c->x; u32 m = c->n; c->x = &ex[ne]; c->n = 0; for (u32 k = 0; k < m; k++) if (x[k].d == s_poso) { if (ne == 4) goto out; ex[ne++] = x[k]; c->n++; for (int j = 0; j < 4; j++) if (x[k].m >> j & 1) ON(x[k].s[j]); } continue; }
+        if (c->type == C_TEX || c->type == C_VTX) { if (c->n > 16) goto out; bool any = false; for (int k = c->n - 1; k >= 0; k--) {
+                if (c->type == C_TEX && c->t[k].op >= 2) goto out; u32 at = 2 * (c->addr + 2 * k), w0 = pw(s->key, at), w1 = pw(s->key, at + 1); const V *d = R + (w1 & 127) * 4;
+                for (int j = 0; j < 4; j++) if ((w1 >> (9 + 3 * j) & 7) < 6) { if (ISON(d + j)) any = true; OFF(d + j); } ON(R + (w0 >> 16 & 127) * 4 + (w0 >> 24 & 3)); }
+            if (!any) { c->type = C_CTL; c->op = 0; } continue; }
+        if (c->type != C_ALU) continue; c->op = 8; u32 k = 0; c->a = dec_alu(s->key, c->w0 & 0x3fffff, (c->w1 >> 18 & 127) + 1, s->st, c->kc, &k); if (!c->a) goto out;
+        static u16 gs[260]; int ng = 0; static u8 need[640]; if (k > 640) goto out; for (u32 q = 0; q < k; q++) { if (!q || c->a[q - 1].last) { if (ng == 260) goto out; gs[ng++] = q; } } u32 pv = 0; gs[ng] = k;
+        for (int h = ng - 1; h >= 0; h--) { u32 a = gs[h], b = gs[h + 1]; bool dot = false;
+            for (u32 q = a; q < b; q++) { const Alu *z = &c->a[q]; bool w = (z->wm && ISON(z->d)) || pv >> z->unit & 1 || z->drel; if (!z->op3 && ((z->op >= 0x2c && z->op <= 0x2f) || z->op == 0x18 || z->op == 0x60 || z->op == 0x15 || z->op == 0x16)) w = true; if (w && !z->op3 && z->op >= 0x50 && z->op <= 0x5f) dot = true; need[q] = w; }
+            if (dot) for (u32 q = a; q < b; q++) if (!c->a[q].op3 && c->a[q].op >= 0x50 && c->a[q].op <= 0x5f) need[q] = true;
+            for (u32 q = a; q < b; q++) if (need[q] && c->a[q].wm) OFF(c->a[q].d); pv = 0;
+            for (u32 q = a; q < b; q++) if (need[q]) for (int j = 0; j < c->a[q].n; j++) { const V *p = c->a[q].s[j].p; ON(p); if ((u32)(p - s_pv) < 5) pv |= 1 << (p - s_pv); } }
+        u32 o = 0; for (int h = 0; h < ng; h++) { int l = -1; for (u32 q = gs[h]; q < gs[h + 1]; q++) if (need[q]) { c->a[o] = c->a[q]; c->a[o].last = 0; l = o++; } if (l >= 0) c->a[l].last = 1; }
+        c->n = o; if (!o) { c->type = C_CTL; c->op = 0; } }
+    if (!ne) goto out; *reg = 0; for (int i = 0; i < 32; i++) if (lv[i >> 3] >> (i & 7) * 4 & 15) *reg |= 1u << i; for (int i = 4; i < 20; i++) if (lv[i]) goto out;       // inputs beyond R31: not that simple
+    fn = jitall(&t);
+    out: s_are = top; return fn;
+}
+static void way(Sh *s) {
+    static u8 on[512]; bool act = true, stk[32]; int sp = 0, n = 0; u32 h = 0x811c9dc5, budget = 1024; s->all = s->pos = NULL;
+    for (int pc = 0; pc < s->ncf && budget--; ) { Cf *c = &s->cf[pc++]; if (c->nof) { if (act || c->type != C_CTL) return; if (c->op == 4 || c->op == 6 || c->op == 7) pc = c->addr; continue; }
+        if (c->type != C_CTL) { if (c->type == C_ALU && c->op == 9 && sp < 31) stk[sp++] = act; if (act) { if (n == 512) return; on[n++] = pc - 1; h = (h ^ pc) * 0x01000193; } if (c->type == C_ALU && c->op != 8) { if (act) act = RUN(c, act); if (c->op > 9) { sp -= c->op - 9; if (sp < 0) sp = 0; act = stk[sp]; } } continue; }
+        if (c->op == 10) { if (!act) { pc = c->addr; sp -= c->pop; if (sp < 0) sp = 0; if (c->pop) act = stk[sp]; } }
+        else if (c->op == 11) { if (sp < 31) stk[sp++] = act; }
+        else if (c->op == 13) { bool t = sp ? stk[sp - 1] : true; act = t && !act; if (!act) { pc = c->addr; sp -= c->pop; if (sp < 0) sp = 0; if (c->pop) act = stk[sp]; } }
+        else if (c->op == 14) { sp -= c->pop; if (sp < 0) sp = 0; if (c->pop) act = stk[sp]; } }
+    for (int i = 0; i < s->nw; i++) if (s->way[i] == h) { s->all = s->wfn[i]; s->pos = s->wpos[i]; s->preg = s->wreg[i]; return; }
+    if (s->nw == 6 || s->ncf > 255) return; static Cf cf[512]; u8 *top = s_are; Sh t = *s; t.cf = cf; t.ncf = n; bool ok = true;
+    for (int i = 0; i < n && ok; i++) { cf[i] = s->cf[on[i]]; Cf *c = &cf[i]; if (c->type != C_ALU) continue; c->op = 8; u32 k = 0; c->a = dec_alu(s->key, c->w0 & 0x3fffff, (c->w1 >> 18 & 127) + 1, s->st, c->kc, &k); c->n = k; if (!c->a) ok = false; }
+    s->way[s->nw] = h; s->wfn[s->nw] = ok ? jitall(&t) : NULL; s->all = s->wfn[s->nw]; s_are = top; s->pos = s->wpos[s->nw] = s->all && !s->st && n <= 256 ? posonly(s, on, n, &s->wreg[s->nw]) : NULL; s->preg = s->wreg[s->nw++];
+#ifdef PROF
+    SYS_Report("WAY %p st %d: %d of %d steps, %s\n", s->key, s->st, n, s->ncf, s->all ? s->pos ? "compiled, position too" : "compiled" : "no");
+#endif
+}
+static void bind_sh(Sh *s) {                                             // uniform blocks are little-endian: copy what each clause locks
+    for (int i = 0; i < s->ncf; i++) { Cf *c = &s->cf[i]; if (!c->kc) continue;
+        for (int k = 0; k < 2; k++) if (c->km[k]) { const u8 *b = L.ub[s->st][c->kb[k]]; u32 off = c->ka[k] * 16, n = c->km[k] == 1 ? 64 : 128, len = L.ublen[s->st][c->kb[k]];
+            for (u32 j = 0; j < n; j++) c->kc[k * 128 + j].u = b && off + j * 4 < len ? l32(b + off + j * 4) : 0; } }
+    if (s->fork) way(s);
+}
 static void exec(Sh *s) {
     bool act = true, stk[32]; int sp = 0; struct { int cf, sp, n; } lp[8]; int nl = 0; const void *pr = s->key; u32 budget = 4096;
     for (int pc = 0; pc < s->ncf && budget--; ) {
@@ -689,7 +762,18 @@ static void go(Sh *s) {
     if (k1 != s_kill && s_jbad++ < 12) SYS_Report("SHADER kill mismatch %p\n", s->key);
 }
 #else
+#ifdef WAYCHECK
+static void go(Sh *s) {
+    if (!s->all) { exec(s); return; } static u32 n, bad; static V r[160][4], a[42][4], b[42][4]; memcpy(r, s_R[s->st], sizeof r); bool k = s_kill;
+    exec(s); memcpy(a, s_out, 128); memcpy(a + 8, s_par, 528); memcpy(a + 41, s_poso, 16); bool k1 = s_kill; memcpy(s_R[s->st], r, sizeof r); s_kill = k; s->all(); memcpy(b, s_out, 128); memcpy(b + 8, s_par, 528); memcpy(b + 41, s_poso, 16);
+    if (++n % 20000 == 0) SYS_Report("WAYCHECK %u runs, %u bad\n", (unsigned)n, (unsigned)bad);
+    for (int i = 0; i < 168; i++) { V x = a[i >> 2][i & 3], y = b[i >> 2][i & 3]; if (x.u == y.u) continue; float d = fabsf(x.f - y.f), m = fabsf(x.f) + 1e-3f; if (d <= m * 2e-3f || (x.f != x.f && y.f != y.f)) continue;
+        if (bad++ < 20) SYS_Report("WAYBAD %p st%d out %d.%c %08x %g want %08x %g\n", s->key, s->st, i / 4, "xyzw"[i & 3], (unsigned)y.u, y.f, (unsigned)x.u, x.f); }
+    if (k1 != s_kill && bad++ < 20) SYS_Report("WAYBAD kill %p\n", s->key);
+}
+#else
 #define go(s) ((s)->all ? (s)->all() : exec(s))
+#endif
 #endif
 
 // ---- vertices ---------------------------------------------------------------------------
@@ -735,10 +819,11 @@ static u32 s_vt[8], s_vn[8]; static inline u32 tb(void) { u32 t; asm volatile("m
 #define TIMED(i, ...) do { __VA_ARGS__; } while (0)
 #define VN(i) (void)0
 #endif
+static u32 s_areg = ~0u;                                        // the inputs wanted
 static void attrs(u32 idx, u32 inst) {
     V (*R)[4] = s_R[0]; R[0][0].u = idx; R[0][1].u = R[0][2].u = 0; R[0][3].u = inst;
     for (u32 i = 0; i < s_nat; i++) {
-        V *d = R[s_at[i].gpr]; u32 o = idx * s_at[i].stride, n = s_at[i].n; const u8 *p = s_at[i].p + o, *m = s_at[i].src;
+        if (s_at[i].gpr < 32 && !(s_areg >> s_at[i].gpr & 1)) continue; V *d = R[s_at[i].gpr]; u32 o = idx * s_at[i].stride, n = s_at[i].n; const u8 *p = s_at[i].p + o, *m = s_at[i].src;
         if (s_at[i].kind && o < s_at[i].size) {
             #define EACH(x) for (int c = 0; c < 4; c++) if (m[c] < n) x; else d[c].u = s_at[i].k[c]
             switch (s_at[i].kind) {
@@ -761,7 +846,7 @@ static void attrs(u32 idx, u32 inst) {
 typedef struct { u32 idx, out; float x, y; } LVtx; static int s_x0, s_y0, s_x1, s_y1;
 static struct { bool on, bad, near; int at; float m[4][4]; } s_lin; static LVtx s_lv[512];
 static struct { const void *vs, *fs; s8 at; } s_lknow[256]; static int s_lk;         // which attribute is the position, by shader; -1: it is not that simple
-static u32 s_nout;
+static u32 s_nout; static bool s_lfew;         // few: known from the picture before, three corners are enough
 static bool lin_pos(u32 idx, float *o) {
     u32 i = s_lin.at, f = idx * s_at[i].stride; if (f >= s_at[i].size) return false; const u8 *p = s_at[i].p + f;
     if (s_at[i].kind == A_F32) { const float *q = (const float *)p; o[0] = q[0]; o[1] = q[1]; o[2] = q[2]; } else { V t[4]; attr_fetch(p, s_at[i].a->format, t); o[0] = t[0].f; o[1] = t[1].f; o[2] = t[2].f; }
@@ -786,11 +871,18 @@ static bool lin_out(u32 i, u32 j, u32 k) {
     if (x0 >= s_x1 + 1 || y0 >= s_y1 + 1 || x1 <= s_x0 - 1 || y1 <= s_y0 - 1) return true;
     return x0 > -9999 && x1 < 9999 && y0 > -9999 && y1 < 9999 && (ifloor(x0 - .65f) == ifloor(x1 - .45f) || ifloor(y0 - .65f) == ifloor(y1 - .45f));
 }
+static void where(u32 idx, int at, const float *q) {           // the position of a corner; q: with this for attribute `at`
+    Sh *s = s_vsh; if (s->pos) { s_areg = s->preg; attrs(idx, 0); s_areg = ~0u; } else attrs(idx, 0); if (q) { V *d = s_R[0][s_at[at].gpr]; for (int c = 0; c < 3; c++) d[c].f = q[c]; }
+#ifdef WAYCHECK
+    if (s->pos) { static u32 n, bad; s->pos(); V a[4]; memcpy(a, s_poso, 16); attrs(idx, 0); if (q) { V *d = s_R[0][s_at[at].gpr]; for (int c = 0; c < 3; c++) d[c].f = q[c]; } go(s); for (int k = 0; k < 4; k++) if (!(fabsf(a[k].f - s_poso[k].f) <= 2e-3f * (fabsf(a[k].f) + 1)) && bad++ < 20) SYS_Report("POSBAD %p %d: %g want %g\n", s->key, k, a[k].f, s_poso[k].f); if (++n % 5000 == 0) SYS_Report("POSCHECK %u, %u bad\n", (unsigned)n, (unsigned)bad); return; }
+#endif
+    if (s->pos) s->pos(); else go(s);
+}
 static bool lin_try(int at, const u32 *ids, int n) {
     float q[3], S; s_lin.at = at; if (!lin_pos(ids[0], q)) return false; S = fabsf(q[0]) + fabsf(q[1]) + fabsf(q[2]); if (!(S > 1)) S = 1; if (!(S < 1e6f)) return false;
-    float r[4][4]; for (int k = 0; k < 4; k++) { attrs(ids[0], 0); V *d = s_R[0][s_at[at].gpr]; for (int c = 0; c < 3; c++) d[c].f = c == k - 1 ? S : 0; go(s_vsh); for (int c = 0; c < 4; c++) r[k][c] = s_poso[c].f; }
+    float r[4][4]; for (int k = 0; k < 4; k++) { float v[3]; for (int c = 0; c < 3; c++) v[c] = c == k - 1 ? S : 0; where(ids[0], at, v); for (int c = 0; c < 4; c++) r[k][c] = s_poso[c].f; }
     for (int c = 0; c < 4; c++) { s_lin.m[c][3] = r[0][c]; for (int k = 0; k < 3; k++) s_lin.m[c][k] = (r[k + 1][c] - r[0][c]) / S; }
-    for (int i = 0; i < n; i++) { if (!lin_pos(ids[i], q)) return false; attrs(ids[i], 0); go(s_vsh); if (!lin_near(q, s_poso)) return false; } return true;
+    for (int i = 0; i < n; i++) { if (!lin_pos(ids[i], q)) return false; where(ids[i], 0, NULL); if (!lin_near(q, s_poso)) return false; } return true;
 }
 static void lin_fit(const u32 *ids, int n) {
     s_lin.on = s_lin.bad = false; int k = 0; while (k < s_lk && (s_lknow[k].vs != L.vs.prog || s_lknow[k].fs != L.fs)) k++;
@@ -798,6 +890,10 @@ static void lin_fit(const u32 *ids, int n) {
     else { if (s_lk == 256) { static u32 turn; k = turn++ & 255; } else s_lk++; s_lknow[k].vs = L.vs.prog; s_lknow[k].fs = L.fs; s_lknow[k].at = -1;
         for (u32 i = 0; i < s_nat && !s_lin.on; i++) if (s_at[i].n >= 3 && s_at[i].src[0] == 0 && s_at[i].src[1] == 1 && s_at[i].src[2] == 2 && s_at[i].p && !s_at[i].a->type && lin_try(i, ids, n)) { s_lin.on = true; s_lknow[k].at = i; }
 #ifdef PROF
+#if defined PROF && 1
+        if (s_lknow[k].at < 0) { SYS_Report("SKVS %p size %u nat %u\n", L.vs.prog, (unsigned)L.vs.size, (unsigned)s_nat); for (u32 i = 0; i < s_nat; i++) { const u8 *p = s_at[i].p ? s_at[i].p + ids[1] * s_at[i].stride : NULL; SYS_Report("  at%u gpr %u loc %u buf %u off %u fmt %x mask %08x stride %u: %08x %08x %08x %08x\n", (unsigned)i, s_at[i].gpr, (unsigned)s_at[i].a->location, (unsigned)s_at[i].a->buffer, (unsigned)s_at[i].a->offset, (unsigned)s_at[i].a->format, (unsigned)s_at[i].a->mask, (unsigned)s_at[i].stride, p ? (unsigned)((u32 *)p)[0] : 0, p ? (unsigned)((u32 *)p)[1] : 0, p ? (unsigned)((u32 *)p)[2] : 0, p ? (unsigned)((u32 *)p)[3] : 0); }
+            for (u32 i = 0; i < L.vs.size / 4 && i < 1200; i += 8) { const u32 *w = L.vs.prog + i; SYS_Report("   VS %p %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", L.vs.prog, (unsigned)i, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7]); } }
+#endif
         SYS_Report("LIN vs %p: position is attribute %d of %u (format %x)\n", L.vs.prog, s_lknow[k].at, (unsigned)s_nat, s_lin.on ? (unsigned)s_at[s_lin.at].a->format : 0);
 #endif
     }
@@ -878,6 +974,15 @@ static void pixel(u32 at, float z) {                          // what the shader
 static bool s_const, s_constok, s_nothing;                                // the shader looks at nothing that changes within a draw; s_out has its answer
 static int s_coarse; static u32 s_triid;                       // 0 off, 1 pairs, 2 squares
 static struct { u32 id; int y; bool kill; V o[4]; } s_row[512];   // results of the row above, by column / 2
+#ifdef PROF                          // where the time of a picture goes: each stage without those inside it
+static u64 s_zt[16], s_zat; static int s_zn;
+static inline int Z(int n) { u64 t = PPCGetTickCount(); s_zt[s_zn] += t - s_zat; s_zat = t; int o = s_zn; s_zn = n; return o; }
+#define ZRESET (memset(s_zt, 0, sizeof s_zt), s_zat = PPCGetTickCount(), s_zn = 0)
+static void z_told(void) { static const char *k[16] = { "title", "setup", "small", "gxfront", "tex", "big", "colkey", "state", "keptfind", "keptprobe", "keptupd", "keptbuild", "direct", "present", "inval", "pick" }; char b[300]; int n = 0; Z(0); for (int i = 0; i < 16; i++) { n += sprintf(b + n, " %s %u", k[i], (unsigned)PPCTicksToUs(s_zt[i])); s_zt[i] = 0; } SYS_Report("ZONES%s\n", b); }
+#else
+#define Z(n) 0
+#define ZRESET (void)0
+#endif
 static u32 s_nshare, s_solid, s_deep;                         // draws of this picture that write depth: 3D; those with perspective, too
 static inline void mix2(float *d, const float *a, const float *b, const float *c, float x, float y, float z) {      // two inputs at once
     asm volatile("psq_l 0,0(%1),0,0; psq_l 1,0(%2),0,0; ps_muls0 0,0,%4; psq_l 2,0(%3),0,0; ps_madds0 0,1,%5,0; ps_madds0 0,2,%6,0; psq_st 0,0(%7),0,0" : "=m"(*(Two *)d) : "b"(a), "b"(b), "b"(c), "f"(x), "f"(y), "f"(z), "b"(d), "m"(*(const Two *)a), "m"(*(const Two *)b), "m"(*(const Two *)c) : "fr0", "fr1", "fr2");
@@ -980,7 +1085,7 @@ static void draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 in
     #define SV(n) asm volatile("stfd " #n ",0(%0); ps_merge11 0," #n "," #n "; stfs 0,0(%1)" :: "b"(&f.d[n - 14]), "b"(&f.p[n - 14]) : "fr0", "memory");
     #define LD(n) asm volatile("lfs " #n ",0(%1); lfd " #n ",0(%0)" :: "b"(&f.d[n - 14]), "b"(&f.p[n - 14]) : "memory");
     FPS(SV) asm volatile("lfs 30,0(%0); lfs 31,4(%0)" :: "b"(k_const) : "memory");
-    draw_(mode, count, type, ix, base, inst); FPS(LD)
+    int o_ = Z(1); draw_(mode, count, type, ix, base, inst); (void)Z(o_); (void)o_; FPS(LD)
 }
 // Whole-screen passes that only move a picture, texel for pixel, are copies. So is
 // FXAA (gathers from a brightness picture made just for it): at a third of the
@@ -1062,7 +1167,7 @@ static bool filter_draw(Target *m, const void *ix, u32 type, u32 count, u32 base
 static void (*s_tri)(const PVtx *a, const PVtx *b, const PVtx *c) = tri;
 static void lin_start(u32 count, u32 type, const void *ix, u32 base, u32 inst, bool near) {       // near: what lies before the near plane is cut off
     s_lin.on = false; if (count < (near ? 36 : 96) || inst > 1) return; u32 id[8]; int n = 0; s_lin.near = near;
-    for (u32 i = 0; i < 8; i++) { u32 q = i * (count - 1) / 7; if (ix) { q = index_at(ix, type, q); if (q == (type == 4 ? 0xffff : L.restart)) continue; } id[n++] = q + base; } if (n > 4) lin_fit(id, n);
+    for (u32 i = 0; i < 8; i += s_lfew ? 3 : 1) { u32 q = i * (count - 1) / 7; if (ix) { q = index_at(ix, type, q); if (q == (type == 4 ? 0xffff : L.restart)) continue; } id[n++] = q + base; } if (n > (s_lfew ? 1 : 4)) lin_fit(id, n);
 }
 static void primitives(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 inst) {
     for (u32 in = 0; in < (inst ? inst : 1); in++) {
@@ -1102,8 +1207,10 @@ static void draw_(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 i
     if (L.cb[0].map) { DROP(3); return; }                                    // a lower mip level of a target: only level 0 is ever sampled
     poly_offset();
     bool big = big_ok(&L.cb[0]) && (((L.colorc >> 4 & 7) != 1 && L.mask & 15 && L.ps.cbmask & 15) || !(L.depthc & 6) || big_ok(&L.db));       // a shadow pass may still have the picture set
-    Target *old = find(L.cb[0].img); u32 osum = old ? old->sum : 0, nosum = 0;      // target() forgets it
+    Target *old = find(L.cb[0].img); u32 osum = old ? old->sum : 0, nosum = 0; bool owhole = old ? old->whole : true;      // target() forgets it
     s_nct = 0; memset(s_ct, 0, sizeof s_ct); s_dt = NULL;
+    if (USE_GX && !big && L.cb[0].img && (L.mask & 15) && (L.ps.cbmask & 15) && held(&L.cb[0])) return;
+    if (USE_GX && !big && !((L.colorc >> 4 & 7) != 1 && L.mask & 15 && L.ps.cbmask & 15) && L.db.img && L.depthc & 6 && held(&L.db)) return;
     if (!big) for (int i = 0; i < 4; i++) if (L.cb[i].img && (L.mask >> 4 * i & 15) && (L.ps.cbmask >> 4 * i & 15)) { s_ct[i] = target(&L.cb[i], false); s_srgb[i] = L.cb[i].flags & 4; if (s_ct[i]) s_nct = i + 1; }
     if (!big && L.db.img && L.depthc & 6) s_dt = target(&L.db, true);
     Target *m = s_ct[0]; for (int i = 1; i < 4 && !m; i++) m = s_ct[i]; if (!m) m = s_dt; if (!m && !big) { DROP(3); return; }
@@ -1127,15 +1234,19 @@ static void draw_(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 i
     for (u32 i = 0; i < s_npar; i++) { u32 c = L.ps.in[i]; s_parsrc[i] = 32; s_flat[i] = c >> 10 & 1; memset(s_par[32], 0, 16); for (u32 k = 0; k < 32 && k < L.vs.outn; k++) if (L.vs.outid[k] == (c & 255)) { s_parsrc[i] = k; break; } }
     if (big) {
 #ifdef PROF
-        u32 np = s_npix; u64 tt = PPCGetTickCount(); gx_draw(mode, count, type, ix, base, inst); vs_note(count, PPCGetTickCount() - tt); static Target fake = { .sw = 640, .sh = 480 }; s_ct[0] = &fake; ps_note(s_npix - np, PPCGetTickCount() - tt); s_ct[0] = NULL;
+        u32 np = s_npix; u64 tt = PPCGetTickCount(); (void)Z(3); gx_draw(mode, count, type, ix, base, inst); vs_note(count, PPCGetTickCount() - tt); static Target fake = { .sw = 640, .sh = 480 }; s_ct[0] = &fake; ps_note(s_npix - np, PPCGetTickCount() - tt); s_ct[0] = NULL;
 #else
         gx_draw(mode, count, type, ix, base, inst);
 #endif
         return;
     }
-    float dv = 1.f / m->div; s_vsx = L.vp[2] / 2 * dv; s_vox = (L.vp[0] + L.vp[2] / 2) * dv; s_vsy = -L.vp[3] / 2 * dv; s_voy = (L.vp[1] + L.vp[3] / 2) * dv; s_vsz = (L.vp[5] - L.vp[4]) / 2; s_voz = (L.vp[5] + L.vp[4]) / 2;
+    (void)Z(2); float dv = 1.f / m->div; s_vsx = L.vp[2] / 2 * dv; s_vox = (L.vp[0] + L.vp[2] / 2) * dv; s_vsy = -L.vp[3] / 2 * dv; s_voy = (L.vp[1] + L.vp[3] / 2) * dv; s_vsz = (L.vp[5] - L.vp[4]) / 2; s_voz = (L.vp[5] + L.vp[4]) / 2;
     s_x0 = L.sc[0] / m->div; s_y0 = L.sc[1] / m->div; s_x1 = (L.sc[0] + L.sc[2] + m->div - 1) / m->div; s_y1 = (L.sc[1] + L.sc[3] + m->div - 1) / m->div; if (s_x1 > (int)m->sw) s_x1 = m->sw; if (s_y1 > (int)m->sh) s_y1 = m->sh;
     if (s_x0 < 0) s_x0 = 0; if (s_y0 < 0) s_y0 = 0;
+    if (!owhole && m == s_ct[0] && m == old && s_nct == 1) { float hx = fabsf(s_vsx), hy = fabsf(s_vsy); int a = ifloor(s_vox - hx), b = ifloor(s_voy - hy), c = ifloor(s_vox + hx) + 1, d = ifloor(s_voy + hy) + 1;
+        if (count <= 12) { float lx = 1e9f, ly = 1e9f, mx = -1e9f, my = -1e9f; bool ok = true; memset(s_vi, 255, sizeof s_vi); for (u32 i = 0; i < count; i++) { const PVtx *v = vertex((ix ? index_at(ix, type, i) : i) + base, 0); if (!(v->p[3] > EPS)) { ok = false; break; } lx = fminf(lx, v->s.x); mx = fmaxf(mx, v->s.x); ly = fminf(ly, v->s.y); my = fmaxf(my, v->s.y); } if (ok && inst < 2 && mode != 17 && lx > -9999 && ly > -9999 && mx < 9999 && my < 9999) { a = ifloor(lx) - 1; b = ifloor(ly) - 1; c = ifloor(mx) + 2; d = ifloor(my) + 2; } }
+        if (a < s_x0) a = s_x0; if (b < s_y0) b = s_y0; if (c > s_x1) c = s_x1; if (d > s_y1) d = s_y1;
+        m->whole = false; if (a < c && b < d) { if (a < m->bx[0]) m->bx[0] = a; if (b < m->bx[1]) m->bx[1] = b; if (c > m->bx[2]) m->bx[2] = c; if (d > m->bx[3]) m->bx[3] = d; } }
 #ifdef WATCH
     u32 px0 = s_npix; { int t0 = -1; for (int i = 0; i < 16; i++) if (L.tex[1][i].img) { t0 = i; break; } Surf *q = &L.tex[1][t0 < 0 ? 0 : t0];
         SYS_Report(" draw m%u n%u t%u vs %08x ps %08x cb %08x %ux%u f%02x db %08x blend %x %08x cc %x mask %x z %x at %u:%f vp %d %d %d %d tex%d %08x %ux%u f%02x tile%u %s\n", (unsigned)mode, (unsigned)count, (unsigned)type, (unsigned)L.vs.prog, (unsigned)L.ps.prog, (unsigned)L.cb[0].img, L.cb[0].w, L.cb[0].h, L.cb[0].fmt | L.cb[0].flags << 8, s_dt ? (unsigned)L.db.img : 0, (unsigned)(L.colorc >> 8 & 255), (unsigned)L.blend[0], (unsigned)(L.colorc >> 4 & 7), (unsigned)L.mask, (unsigned)L.depthc, (unsigned)L.atest, L.aref, (int)L.vp[0], (int)L.vp[1], (int)L.vp[2], (int)L.vp[3], t0, (unsigned)q->img, q->w, q->h, q->fmt | q->flags << 8, q->tile, find(q->img) ? "RT" : ""); }
@@ -1175,7 +1286,8 @@ static void draw_(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 i
             static u32 same, diff, none; if (osum == nosum) same++; else if (osum) diff++; else none++; if ((same + diff + none) % 200 == 0) SYS_Report("MAPS %u same %u changed %u fresh\n", (unsigned)same, (unsigned)diff, (unsigned)none);
 #endif
             if (osum == nosum) { m->sum = osum; return; }
-            if (lm_swap(osum, nosum, m)) { m->sum = nosum; return; } }
+            if (lm_swap(osum, nosum, m)) { m->sum = nosum; return; }
+            if (osum && ((m - s_tg) + s_npic) & 3) { m->sum = osum; return; } }        // they change slowly: a quarter of them in each picture
     }
     if (nosum) m->sum = nosum;
 #ifdef PROF
@@ -1193,7 +1305,7 @@ static void draw_(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 i
 // ---- running commands ---------------------------------------------------------------------
 static void clear(const Surf *s, const float *c) {
     if (g_latte_skip && USE_GX) return; if (big_ok(s)) { if (s->fmt != 1) big_clear(s, c); return; }
-    Target *t = target(s, false); if (!t) return; u32 n = t->sw * t->sh; put(t, 0, c, s->flags & 4);
+    if (USE_GX && held(s)) return; Target *t = target(s, false); if (!t) return; u32 n = t->sw * t->sh; put(t, 0, c, s->flags & 4);
     if (t->wide) { u64 v = *(u64 *)t->px, *d = t->px; for (u32 i = 0; i < n; i++) d[i] = v; } else { u32 v = *(u32 *)t->px, *d = t->px; for (u32 i = 0; i < n; i++) d[i] = v; }
 }
 static void copy_surf(const Surf *s, const Surf *d) {
@@ -1233,7 +1345,7 @@ static void run(u32 op, const u32 *a, u32 n) {
     case ALPHAC: L.atest = a[0]; memcpy(&L.aref, a + 1, 4); break; case POLYC: L.poly = a[0] & 1 << 31 ? (a[0] & 0x7ff) | (L.poly & 0x1800) : a[0]; break; case POLYO: memcpy(L.poff, a, 16); break; case MASKC: L.mask = a[0]; break; case BCOL: memcpy(L.bcol, a, 16); break;
     case RESTART: L.restart = a[0]; break; case CTX: context((u32 *)a[0], a[1]); break;
     case CLEAR: { Surf s; memcpy(&s, a, sizeof s); clear(&s, (const float *)(a + 6)); break; }
-    case CLEARD: { Surf s; memcpy(&s, a, sizeof s); s.depth = 0xffff; if (!(a[7] & 1)) break; if (big_ok(&s)) { float q; memcpy(&q, a + 6, 4); if (!g_latte_skip) big_zclear(s.img, q); break; } Target *t = target(&s, true); float z; memcpy(&z, a + 6, 4); if (t) for (u32 i = 0; i < t->sw * t->sh; i++) ((float *)t->px)[i] = z; break; }
+    case CLEARD: { Surf s; memcpy(&s, a, sizeof s); s.depth = 0xffff; if (!(a[7] & 1)) break; if (big_ok(&s)) { float q; memcpy(&q, a + 6, 4); if (!g_latte_skip) big_zclear(s.img, q); break; } if (USE_GX && !g_latte_skip && held(&s)) break; Target *t = target(&s, true); float z; memcpy(&z, a + 6, 4); if (t) for (u32 i = 0; i < t->sw * t->sh; i++) ((float *)t->px)[i] = z; break; }
     case DRAW: draw(a[0], a[1], 0, NULL, a[2], a[3]); break; case DRAWI: draw(a[0], a[1], a[2], (const void *)a[3], a[4], a[5]); break;
     case CALL: play((const u32 *)a[0], a[1] / 4); break;
     case COPYS: { Surf s, d; memcpy(&s, a, sizeof s); memcpy(&d, a + 6, sizeof d); copy_surf(&s, &d); break; }
@@ -1244,10 +1356,10 @@ void latte_stat(void) { SYS_Report("GPU swaps %u, this frame %u draws %u tris %u
 static struct { u32 m; void *p; u32 n; } s_inv[128]; static u32 s_ninv;               // memory the title wrote during frames that were not drawn
 static void wrote(u32 m, void *p, u32 n) { if (m & 0x42) gt_wrote(p, n), ts_wrote(p, n); if (m & 0x41) rep_wrote(p, n); if (!(m & 0x42)) return; if (n < 1024) for (u32 q = (u32)p & ~7, e = (u32)p + n; q < e; q += 8) { Bc *b = &s_bc[(q >> 3 ^ q >> 12) & 511]; if ((u32)b->key - (u32)p < n) b->key = NULL; } else for (int i = 0; i < 512; i++) if ((u32)s_bc[i].key - (u32)p < n) s_bc[i].key = NULL; }
 static void present_(void);
-static void inv_all(void) { for (u32 i = 0; i < s_ninv; i++) wrote(s_inv[i].m, s_inv[i].p, s_inv[i].n); s_ninv = 0; }
+static void inv_all(void) { int o = Z(14); for (u32 i = 0; i < s_ninv; i++) wrote(s_inv[i].m, s_inv[i].p, s_inv[i].n); s_ninv = 0; (void)Z(o); (void)o; }
 static void present(void) { present_(); if (!g_latte_skip) inv_all(); }
 static bool s_restful;                                            // a loading screen: skipped to give the loader time
-bool latte_begin(void) { if (s_ndraw || s_restful || g_opt.every) return false; g_latte_skip = 0; inv_all(); s_t0 = PPCGetTickCount(); return true; }      // draw this frame after all
+bool latte_begin(void) { if (s_ndraw || s_restful || g_opt.every) return false; g_latte_skip = 0; ZRESET; inv_all(); s_t0 = PPCGetTickCount(); return true; }      // draw this frame after all
 static void present_(void) {
 #ifdef WATCH
     if (!g_latte_skip) { SYS_Report("JIT check: %u clause runs compared, %u wrong; dropped %u %u %u %u %u\n", (unsigned)s_jcheck, (unsigned)s_jbad, (unsigned)s_drop[0], (unsigned)s_drop[1], (unsigned)s_drop[2], (unsigned)s_drop[3], (unsigned)s_drop[4]); memset(s_drop, 0, sizeof s_drop); }
@@ -1282,18 +1394,21 @@ static void present_(void) {
     { extern void sched_runs(void); if (!g_latte_skip) { sched_runs(); vs_told(); } }
     if (!g_latte_skip) { g_prof_lv = s_solid && s_gtris > 5000; SYS_Report("CYCLE between: busy %u idle %u ms; picture: busy %u idle %u ms\n", (unsigned)g_prof_c[1][0], (unsigned)g_prof_c[1][1], (unsigned)g_prof_c[0][0], (unsigned)g_prof_c[0][1]); memset(g_prof_c, 0, sizeof g_prof_c); }
 #endif
+#ifdef PROF
+    if (!g_latte_skip) z_told();
+#endif
     if (!g_latte_skip) gx_stat();
 #ifdef PROF
     { extern void sched_dump(void); static u32 n; if (!s_solid && !(++n % 1200)) sched_dump(); }
 #endif
-    s_ndraw = s_ntri = s_npix = s_nshare = 0; bool drawn = !g_latte_skip; 
+    (void)Z(13); s_ndraw = s_ntri = s_npix = s_nshare = 0; bool drawn = !g_latte_skip; 
     // A flat picture while no button is pressed is a loading screen, or might as well be one:
     // drawing it gets a ninth of the time (but once in 2 s at least), the loader the rest.
     static u32 keys; static u64 last, key; static bool flat; if (drawn) { flat = !(g_latte_solid = s_solid); g_latte_deep = s_deep || !USE_GX; last = now; } s_solid = s_deep = 0;
     if (keys != g_keys) { keys = g_keys; key = now; }
-    static u32 count; static u64 cost, end; if (drawn) { g_latte_new = 4; cost = now - s_t0; s_slow = cost > PPCMsToTicks(200); if (s_slow && g_latte_solid && cost < PPCMsToTicks(600)) cost = PPCMsToTicks(200); end = now; g_latte_due = false; }        // every 0: as soon as the title has caught up with the clock, or for half the time if it never does (a big scene: 200 ms, for more pictures)
+    static u32 count; static u64 cost, end; if (drawn) { s_npic++; g_latte_new = 4; cost = now - s_t0; s_slow = cost > PPCMsToTicks(90); if (cost > PPCMsToTicks(200) && g_latte_solid && cost < PPCMsToTicks(600)) cost = PPCMsToTicks(200); end = now; g_latte_due = false; }        // every 0: as soon as the title has caught up with the clock, or for half the time if it never does (a big scene: 200 ms, for more pictures)
     s_restful = g_opt.every != 1 && flat && now - last < PPCMsToTicks(2000) && now - last < 8 * cost && now - key > PPCMsToTicks(3000);
-    u64 rest = g_latte_computes && !g_latte_deep ? PPCMsToTicks(400) : cost;                                    // a loading screen that computes: a picture now and then is enough
+    u64 rest = g_latte_computes && !g_latte_deep ? PPCMsToTicks(400) : s_slow ? cost / 2 : cost;                                    // a loading screen that computes: a picture now and then is enough
     g_latte_skip = (g_opt.every ? ++count < g_opt.every : !g_latte_due && now - end < rest && now - end < PPCMsToTicks(4000)) || s_restful; if (!g_latte_skip) count = 0;
     if (!drawn) { g_frames++; s_t0 = PPCGetTickCount(); return; }
     s_pic[1] = s_pic[0]; s_pic[0] = s_skipd; used_next(); s_luma = s_luma2; s_luma2 = NULL;

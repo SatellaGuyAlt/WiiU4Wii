@@ -1,6 +1,5 @@
 build/
-build-arm/
-build-debug/
+build-*/
 *.o
 *.d
 *.elf

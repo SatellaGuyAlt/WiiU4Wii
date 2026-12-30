@@ -513,7 +513,7 @@ static void OSWaitEvent_(OSEvent *e) {
 
 static BOOL OSWaitEventWithTimeout_(OSEvent *e, OSTime ns) {
     u64 end = PPCGetTickCount() + ns * 243 / 4000; LOCK();
-    while (!e->value) { s64 left = end - PPCGetTickCount(); if (left <= 0) { UNLOCK(); return FALSE; } UNLOCK(); KThreadSleepTicks(left > 60750 ? 60750 : left); _st = PPCIrqLockByMsr(); }
+    while (!e->value) { s64 left = end - PPCGetTickCount(); if (left <= 0) { UNLOCK(); return FALSE; } UNLOCK(); KThreadSleepTicks(left > g_tbms ? g_tbms : left); _st = PPCIrqLockByMsr(); }
     if (e->mode == OS_EVENT_MODE_AUTO) e->value = FALSE;
     UNLOCK(); return TRUE;
 }

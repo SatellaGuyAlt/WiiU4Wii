@@ -113,9 +113,18 @@ Needs devkitPPC, devkitARM, libogc 3, libfat, ppc-zlib and the wut headers.
     make            # boot.dol: for the Homebrew Channel, with Wii Remotes, homebrew only
     make bootmii SOFTDRAW=1    # development: adds software drawing, a slow reference picture (make clean first)
 
+### Overclock to 945 MHz (optional, at your own risk)
+
+    make -C starlet OC=1    # starlet/armboot-945.bin: use it as armboot.bin, with a ppcboot.elf built from the same source
+
+Raises the Wii's system clock from 243 to 315 MHz, so the CPU runs at 945 MHz instead of 729. **It can damage
+your Wii, and it has never been run on a real one from this project**, only imitated in the emulator. It is for
+newer Wiis (RVL-CPU-40 and later); on others the clock is left alone. To undo it, put the normal `armboot.bin` back.
+
 Tests are in `tests/`, the emulator setup in `tools/pair`.
 
 ## Credits
 
 - The menu follows [nullDC4Wii](https://github.com/BenoitAdam94/nullDC4Wii) (MIT, (c) BenoitAdam94).
 - `starlet/` contains code from [mini](https://github.com/fail0verflow/mini), GPL v2 (`starlet/COPYING`).
+- The overclock in `starlet/oc/` is from [WiiOverclock](https://github.com/Wack0/WiiOverclock) by Wack0, GPL v2.

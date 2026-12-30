@@ -76,7 +76,7 @@ static bool jok(const Alu *q) {
     if (predop(q->op) || (q->op >= 0x2c && q->op <= 0x2f)) return true;
     if (q->exec) return false; if (q->op == 0x18 || q->op == 0x60) return !q->clamp && !q->omod;
     if (q->op <= 0x0f || q->op == 0x19 || q->op == 0x1a || (q->op >= 0x30 && q->op <= 0x35) || (q->op >= 0x3a && q->op <= 0x3d) || q->op == 0x50 || q->op == 0x51) return true;
-    return q->op == 0x10 || q->op == 0x14 || (q->op >= 0x61 && q->op <= 0x6a) || q->op == 0x6b || q->op == 0x6c || (q->op >= 0x6e && q->op <= 0x72);
+    return q->op == 0x10 || q->op == 0x14 || (q->op >= 0x61 && q->op <= 0x6a) || q->op == 0x6b || q->op == 0x6c || (q->op >= 0x6e && q->op <= 0x73) || q->op == 0x75;
 }
 // cond: 0 eq, 1 gt, 2 ge, 3 ne -> branch around the "true" instruction
 static void jbtrue(u32 c) { static const u8 bo[4] = { 4, 4, 12, 12 }, bi[4] = { 2, 1, 0, 2 }; J(BC(bo[c], bi[c], 8)); }
@@ -171,6 +171,7 @@ static void jclause(const Alu *q, u32 n, int st) {
                   if (k->op == 0x6a) J(FA(f, A, 10, 0, 25)); else J(FMR(f, 10)); if (b < s_je) *b = BC(4, 1, (s_jp - b) * 4); } break;
             case 0x6b: A = jf(0, &s[0]); J(63u << 26 | 10 << 21 | A << 11 | 15 << 1); jmem(54, 10, s_scr); jmem(32, r, &s_scr[1]); fl = false; break;
             case 0x6c: ji(9, &s[0]); RES(); J(DFORM(27, 9, 9, 0x8000)); J(DFORM(15, 0, 0, 0x4330)); jmem(36, 0, &s_scr[0]); jmem(36, 9, &s_scr[1]); jmem(50, 10, s_scr); jmem(50, 11, &k_i2d); J(FD(10, 10, 0, 11, 20)); J(63u << 26 | f << 21 | 10 << 11 | 12 << 1); break;
+            case 0x73: case 0x75: ji(9, &s[0]); ji(0, &s[1]); J(XF(r, 9, 0, 235)); fl = false; break;
             case 0x70 ... 0x72: ji(9, &s[0]); ji(0, &s[1]); J(21u << 26 | 0 << 21 | 0 << 16 | 27 << 6 | 31 << 1); J(k->op == 0x70 ? XF(9, r, 0, 792) : k->op == 0x71 ? XF(9, r, 0, 536) : XF(9, r, 0, 24)); fl = false; break;
             }
             if (fl && (k->clamp | k->omod)) jmods(k, 14 + rr[u]);
@@ -193,10 +194,15 @@ static void jclause(const Alu *q, u32 n, int st) {
 }
 static u32 (*jit(const Alu *q, u32 n, int st))(u32) { u32 *s = jstart(st); if (!s) return NULL; s_whole = false; jclause(q, n, st); rflush(st, true); return jend(s); }
 static void rsync(const V *p) { int i = rfind(p); if (i >= 0) for (int k = 0; k < NNM; k++) if (s_rg[i].nm[k] == p && s_rg[i].dirty >> k & 1) { jmem(52, 14 + i, p); s_rg[i].dirty &= ~(1 << k); } }
+#ifdef PROF
+#define WHYJ(n) SYS_Report("  not whole: %d\n", n)
+#else
+#define WHYJ(n) (void)0
+#endif
 static void (*jitall(Sh *s))(void) {
     for (int i = 0; i < s->ncf; i++) { const Cf *c = &s->cf[i];                // only straight lines
-        if (c->type == C_CTL && c->op) return NULL; if (c->type != C_ALU) continue; if (c->op != 8) return NULL;
-        for (u32 k = 0; k < c->n; k++) { if (c->a[k].drel || (!c->a[k].op3 && c->a[k].exec & 1)) return NULL; for (int j = 0; j < c->a[k].n; j++) if (c->a[k].s[j].rel && INGPR(c->a[k].s[j].p, s->st)) return NULL; } }
+        if (c->type == C_CTL && c->op && c->op != 19) { WHYJ(1); return NULL; } if (c->type != C_ALU) continue; if (c->op != 8) { WHYJ(2); return NULL; }
+        for (u32 k = 0; k < c->n; k++) { if (c->a[k].drel || (!s->fork && !c->a[k].op3 && c->a[k].exec & 1)) { WHYJ(3); return NULL; } for (int j = 0; j < c->a[k].n; j++) if (c->a[k].s[j].rel && INGPR(c->a[k].s[j].p, s->st)) { WHYJ(4); return NULL; } } }
     u32 *start = jstart(s->st); if (!start) return NULL; s_whole = true; s_jsh = s;
     for (s_jcf = 0; s_jcf < s->ncf; s_jcf++) { const Cf *c = &s->cf[s_jcf];
         if (c->type == C_ALU) { for (int u = 0; u < 5; u++) rkill(&s_pv[u]); J(DFORM(14, 3, 0, 1)); jclause(c->a, c->n, s->st); }
@@ -210,7 +216,7 @@ static void (*jitall(Sh *s))(void) {
             J(DFORM(15, 3, 0, (u32)t >> 16)); J(DFORM(24, 3, 3, (u32)t)); jcall(texrun);
         }
         else if (c->type == C_EXP) for (u32 i = 0; i < c->n; i++) for (int k = 0; k < 4; k++) if (c->x[i].d && c->x[i].m >> k & 1) { s_age++; Src v = { .p = c->x[i].s[k] }; jmem(52, jraw(&v), &c->x[i].d[k]); }
-        if (s_jp >= s_je) return NULL;
+        if (s_jp >= s_je) { WHYJ(5); return NULL; }
         s_jcf++; rpurge(NULL, NULL); s_jcf--;
     }
     return jend(start);

@@ -7,7 +7,8 @@
 
 void _main(void *base);
 void fault(u32 pc, u32 psr) { con_printf("ARM fault at %08x, psr %08x\n", pc, psr); (void)pc; (void)psr; for (;;); }
-void udelay(u32 us) { u32 n = us * 19 / 10 + 1, t = ticks(); while (ticks() - t < n); }
+u32 g_ms = 1898, g_bus = 243000000;
+void udelay(u32 us) { u32 n = us * g_ms / 1000 + 1, t = ticks(); while (ticks() - t < n); }
 
 #define ARM_Y1 1        // reply ready
 #define ARM_X1 4        // request waiting (write 1 to clear)
@@ -40,7 +41,12 @@ static int serve(volatile Mail *m) {
 }
 void _main(void *base) {
     (void)base;
-    con_init(); mem_initialize();
+    con_init();
+#if OC
+    g_bus = overclock();                                   // before anything is in main memory
+#endif
+    mem_initialize();
+    con_printf("system clock %u Hz\n", g_bus);
     con_printf("WiiU4Wii Starlet firmware %d\n", MB_VERSION);
     set32(HW_GPIO1OWNER, 0xc120);                          // Broadway drives the video encoder, sensor bar and slot LED
     write32(HW_ARMIRQMASK, 0); write32(HW_ARMIRQFLAG, 0xffffffff);

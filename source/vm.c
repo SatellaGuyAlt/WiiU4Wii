@@ -397,7 +397,8 @@ u32 vm_init(void *ram, u32 size, u32 want, int dev, const VmExtent *ext, int n) 
     s_pool = TAKE(32, pool - s_nseg1 * BLK);
     s_fr1 = (u8 *)((u32)g_vm_fr1 + PG - 1 & ~(PG - 1)); s_nf1 = g_vm_fr1size > PG ? (g_vm_fr1size - PG) / PG : 0;
     s_nframe = (end - a - 64) / PG + s_nf1; s_owner = TAB(s_nframe * 4); s_free = TAB(s_nframe * 2); s_pinned = TAB(s_nframe); s_dirty = TAB(s_nframe);
-    s_frames = TAKE(PG, 0); s_nframe = (end - (u32)s_frames) / PG + s_nf1; if (s_nframe > 0xfffe) s_nframe = 0xfffe;
+    s_frames = TAKE(PG, 0); { u32 most = s_nframe; s_nframe = (end - (u32)s_frames) / PG + s_nf1; if (s_nframe > most) s_nframe = most; }       // the tables have room for no more
+    if (s_nframe > 0xfffe) s_nframe = 0xfffe;
     memset(s_htab, 0, ht); for (u32 i = 0; i < nd; i++) s_dir[i] = s_none; memset(s_live, 0, s_nblk * 2); memset(s_seg, 0xff, s_nblk * 2);
     memset(s_blkof, 0xff, s_nseg * 2); memset(s_owner, 0xff, s_nframe * 4); memset(s_pinned, 0, s_nframe); memset(s_dirty, 0, s_nframe);
     memset(s_iobl, 0xff, sizeof s_iobl); memset(s_miss, 0xff, sizeof s_miss); s_nfseg = s_nseg; open_seg(0); s_oldest = s_nseg - 1;

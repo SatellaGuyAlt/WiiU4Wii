@@ -111,6 +111,15 @@ static bool chunk_at(void) {                                     // are the corn
     static const u8 of[5] = { 0, 12, 20, 24, 28 }, ty[5] = { 0x11, 0x0d, 0x0a, 0x0a, 0x07 }; if (s_nat != 4 + (s_ckk == 2)) return false;
     for (u32 i = 0; i < s_nat; i++) { const GX2AttribStream *a = s_at[i].a; int k = 0; while (k < 5 && of[k] != a->offset) k++; if (k == 5 || a->buffer || a->type || ((a->format & 31) != ty[k] && (k || (a->format & 31) != 0x13))) return false; } return true;
 }
+// A piece of terrain is a cube of 16 blocks. About one in six handed in lies wholly outside the picture: not sent, and
+// its corners need not even be in memory.
+static bool chunk_out(const u8 *p, u32 count) {
+    int x = *(const s16 *)(p + 14); if (*(const s16 *)(p + count * 16 - 2) != x || *(const s16 *)(p + (count / 2 & ~3) * 16 + 14) != x) return false;
+    bool persp = fabsf(L.ur[0][11][3].f) < 1e-6f; u32 f = 31;
+    for (int i = 0; i < 8; i++) { float q[3] = { x + (i & 1 ? 17 : -1), i & 2 ? 17 : -1, i & 4 ? 17 : -1 }, c[3]; for (int r = 0; r < 3; r++) c[r] = s_ck.e[r][0] * q[0] + s_ck.e[r][1] * q[1] + s_ck.e[r][2] * q[2] + s_ck.e[r][3];
+        float w = persp ? -c[2] : 1; f &= (c[0] > w) | (c[0] < -w) << 1 | (c[1] > w) << 2 | (c[1] < -w) << 3 | (w < 0) << 4; }
+    return f != 0;
+}
 static bool chunk_draw(u32 mode, u32 count, const void *ix, u32 base, u32 inst) {
     if (mode != 19 || ix || inst > 1 || !s_vsh || !s_psh || (s_ckk = chunk_is()) < 0) return CNO(20); count &= ~3; if (!count) return true;
     if (s_ckk) {
@@ -126,7 +135,7 @@ static bool chunk_draw(u32 mode, u32 count, const void *ix, u32 base, u32 inst) 
         return true;
     }
     const u8 *p = L.ab[0].p + base * 16; if (!L.ab[0].p || L.ab[0].stride != 16 || (u32)p & 3 || (base + count) * 16 > L.ab[0].size + 15 || s_nat != 2 || s_at[0].a->offset || s_at[1].a->offset != 8) return CNO(21);
-    if (!chunk_state()) return false; fifo_wait(); s_solid++; s_deep++; s_gdraws++; s_gtris += count / 2; s_ckn += count;
+    if (!chunk_state()) return false; if (chunk_out(p, count)) return true; fifo_wait(); s_solid++; s_deep++; s_gdraws++; s_gtris += count / 2; s_ckn += count;
     static u8 loose[32][64]; u32 nl = 0, at[33]; int xo = *(const s16 *)(p + 14); chunk_mtx(xo); bool idx = false;
     while (count) {                                              // 32 pages at a time
         u32 off = (u32)p & 4095, n = (32 * 4096 - off) / 16 & ~3; if (n > count) n = count; s_ckp += (off + n * 16 + 4095) / 4096;
