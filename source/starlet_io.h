@@ -1,4 +1,5 @@
 #pragma once
+#define FAT_CACHE 12, 16                                // pages, sectors each: opening a file looks through many small folders
 #include <ogc/disc_io.h>
 #include "mailbox.h"
 typedef struct { u32 calls, bytes; u64 ticks; } MailStats;

@@ -5,21 +5,24 @@
 // Small targets (shadows, lighting maps, text) are still drawn by the code above.
 
 // ---- pictures of 1280x720 that live in the frame buffer, one at a time ----
-typedef struct { const u8 *key; u16 w, h; u32 ver, pulled, used; void *save; u32 clr; bool saved, read, skip, pend, layer, empty; } Big;      // layer: cleared to see-through (the frame buffer keeps no alpha); empty: nothing drawn on it since
+typedef struct { const u8 *key; u16 w, h; u32 ver, pulled, used; void *save; u32 clr; bool saved, read, skip, pend, layer, empty, sa, again, fs; u32 room; } Big;      // layer: cleared to see-through; empty: nothing drawn on it since; sa: saved with alpha; again: it returns to the frame buffer to be drawn on, so it is saved at full size (fs)
 // pend: cleared to clr, but not in the frame buffer yet; read: someone looked at the saved copy; skip: nobody did last time, so do not make one
 static Big s_big[6]; static Big *s_own, *s_same;               // what the frame buffer holds; another one with the same content
 static const u8 *s_edb; static struct { const u8 *key; float z; bool todo; } s_zc[4]; static u32 s_gver, s_gdraws, s_gverts, s_gtris, s_gbad; static u64 s_gtex, s_gpull;
 static bool big_ok(const Surf *s) { return USE_GX && s->img && s->w >= 960 && s->h >= 540 && s->w * 9 == s->h * 16; }
 static Big *big_find(const void *k) { for (int i = 0; i < 6; i++) if (k && s_big[i].key == k) return &s_big[i]; return NULL; }
-typedef struct { const u8 *img; u32 ver, map, used, size; u16 w, h, gw, gh, z; u8 fmt, mips, sfmt; bool stale, check, aonly; float lo[4], hi[4]; u32 sum; void *gx; } GTex;
+typedef struct { const u8 *img; u32 ver, map, used, size; u16 w, h, gw, gh, z; u8 fmt, mips, sfmt; bool stale, check, aonly; float lo[4], hi[4]; u32 sum, full; void *gx; } GTex;
 #define NGT 192
 static GTex s_gt[NGT]; static u32 s_gsync;                     // textures used after this stamp may still be waited for by the GPU
 static void *s_gheap;                                          // memory of its own
 static void gt_drop(GTex *t) { if (t->used > s_gsync) { GX_DrawDone(); s_gsync = s_skipd; } xheap_free(s_gheap, t->gx); memset(t, 0, sizeof *t); }
 static bool gt_oldest(void) { GTex *o = NULL; for (int i = 0; i < NGT; i++) if (s_gt[i].gx && (!o || s_gt[i].used < o->used)) o = &s_gt[i]; if (!o) return false; gt_drop(o); return true; }
-static void *g_room(u32 n) { if (!s_gheap && g_gpu.size) s_gheap = xheap_create(g_gpu.base, g_gpu.size); if (!s_gheap) s_gheap = s_heap; void *p; while (!(p = xheap_alloc(s_gheap, n, 32))) if (s_gheap == s_heap ? !tg_stale(NULL) && !lm_drop(false) && !gt_oldest() && !lm_drop(true) : !gt_oldest()) return NULL; return p; }
+static bool rep_yield(void);
+static void *g_room(u32 n) { if (!s_gheap && g_gpu.size) s_gheap = xheap_create(g_gpu.base, g_gpu.size); if (!s_gheap) s_gheap = s_heap; void *p; while (!(p = xheap_alloc(s_gheap, n, 32))) if (rep_yield()) continue; else if (s_gheap == s_heap ? !tg_stale(NULL) && !lm_drop(false) && !gt_oldest() && !lm_drop(true) : !gt_oldest()) return NULL; return p; }
 
+static void chunk_end(void);
 static void gx_quad(float x0, float y0, float x1, float y1, u32 c, bool tex) {      // in frame buffer pixels
+    chunk_end();
     Mtx44 p; Mtx m; guOrtho(p, 0, 480, 0, 640, 0, 1); GX_LoadProjectionMtx(p, GX_ORTHOGRAPHIC); guMtxIdentity(m); GX_LoadPosMtxImm(m, GX_PNMTX0); GX_SetCurrentMtx(GX_PNMTX0);
     GX_SetViewport(0, 0, 640, 480, 0, 1); GX_SetScissor(0, 0, 640, 480); GX_SetCullMode(GX_CULL_NONE); GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0); GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_COPY); GX_SetAlphaUpdate(GX_TRUE);
     GX_SetNumChans(1); GX_SetNumTevStages(1); GX_SetNumIndStages(0); GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
@@ -31,29 +34,49 @@ static void gx_quad(float x0, float y0, float x1, float y1, u32 c, bool tex) {  
 }
 // A clear is only noted down: titles clear helper pictures in the middle of a scene, and
 // the scene should not have to leave the frame buffer for that.
+// Menus draw text and shadows on see-through layers. Those get a frame buffer with alpha (six bits a colour) and
+// are kept as RGB5A3 at full size; which pictures are ever used that way is remembered.
+static const void *s_seen[16]; static bool s_pf;
+#ifdef FTRACE
+static void probe(const char *what, const void *k) { if (!s_trace) return; static u8 t[128 * 24 * 2] __attribute__((aligned(32))); DCInvalidateRange(t, sizeof t); GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL); GX_SetTexCopySrc(180, 188, 128, 24); GX_SetTexCopyDst(128, 24, GX_TF_RGB565, GX_FALSE); GX_CopyTex(t, GX_FALSE); GX_PixModeSync(); GX_DrawDone(); GX_SetCopyFilter(g_rmode->aa, g_rmode->sample_pattern, GX_TRUE, g_rmode->vfilter); DCInvalidateRange(t, sizeof t);
+    u32 a = 0, b = 0, c = 0; for (u32 q = 0; q < 128 * 24; q++) { u32 g = ((u16 *)t)[q] >> 5 & 63; if (g < 16) a++; else if (g < 40) b++; else c++; } SYS_Report("PROBE %s %p: dark %u mid %u light %u\n", what, k, (unsigned)a, (unsigned)b, (unsigned)c); }
+#else
+#define probe(a, b) (void)0
+#endif
+static bool big_wants(const void *k) { for (int i = 0; i < 16; i++) if (s_seen[i] == k) return true; return false; }
+static void big_want(const void *k) { static u32 n; if (!big_wants(k)) s_seen[n++ & 15] = k; }
+static void big_pf(bool a) { if (a == s_pf) return; s_pf = a; GX_DrawDone(); GX_SetPixelFmt(a ? GX_PF_RGBA6_Z24 : GX_PF_RGB8_Z24, GX_ZC_LINEAR); }
+static bool big_al(const Big *b) { return b->layer && big_wants(b->key); }
+static bool big_mem(Big *b, bool full) { u32 n = full ? 640 * 480 * 2 : 320 * 240 * 2; if (b->save && b->room == n) return true; if (b->save) { GX_DrawDone(); s_gsync = s_skipd; xheap_free(s_gheap, b->save); } b->room = n; return (b->save = g_room(n)) != NULL; }
 static bool big_fill(Big *b) {
-    if (!b->pend) return b->saved; if (!b->save && !(b->save = g_room(320 * 240 * 2))) return false; GX_DrawDone(); s_gsync = s_skipd;
-    u32 c = (b->clr >> 27) << 11 | (b->clr >> 18 & 63) << 5 | (b->clr >> 11 & 31), *d = b->save; c |= c << 16; for (int i = 0; i < 320 * 240 / 2; i++) d[i] = c;
-    DCFlushRange(b->save, 320 * 240 * 2); GX_InvalidateTexAll(); b->pend = false; return b->saved = true;
+    if (!b->pend) return b->saved; bool al = big_al(b); b->fs = al || b->again; if (!big_mem(b, b->fs)) return false; GX_DrawDone(); s_gsync = s_skipd; b->sa = al;
+    u32 c = (b->clr >> 27) << 11 | (b->clr >> 18 & 63) << 5 | (b->clr >> 11 & 31), *d = b->save; if (al) c = (b->clr >> 5 & 7) << 12 | b->clr >> 28 << 8 | (b->clr >> 20 & 15) << 4 | (b->clr >> 12 & 15); c |= c << 16; for (u32 i = 0; i < b->room / 4; i++) d[i] = c;
+    DCFlushRange(b->save, b->room); GX_InvalidateTexAll(); b->pend = false; return b->saved = true;
 }
-static bool big_keep(Big *b, bool must) {                        // frame buffer -> memory, as a texture of half the size each way
-    if (b && b->pend && !big_fill(b)) return false; if (!b || b->saved) { if (b && must) b->read = true; return b != NULL; } if (b->skip && !must) return false; if (!b->save && !(b->save = g_room(320 * 240 * 2))) return false;
-    DCInvalidateRange(b->save, 320 * 240 * 2); GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL); GX_SetTexCopySrc(0, 0, 640, 480); GX_SetTexCopyDst(320, 240, GX_TF_RGB565, GX_TRUE); GX_CopyTex(b->save, GX_FALSE); GX_PixModeSync(); GX_InvalidateTexAll();
+static bool big_keep(Big *b, bool must) { chunk_end();                        // frame buffer -> memory, as a texture of half the size each way
+    if (b && b->pend && !big_fill(b)) return false; if (!b || b->saved) { if (b && must) b->read = true; return b != NULL; } if (b->skip && !must) return false; b->fs = s_pf || b->again; if (!big_mem(b, b->fs)) { if (s_pf || !b->fs) return false; b->again = b->fs = false; if (!big_mem(b, false)) return false; } b->sa = s_pf;
+    probe("keep", b->key); DCInvalidateRange(b->save, b->room); GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL); GX_SetTexCopySrc(0, 0, 640, 480); if (b->fs) GX_SetTexCopyDst(640, 480, s_pf ? GX_TF_RGB5A3 : GX_TF_RGB565, GX_FALSE); else GX_SetTexCopyDst(320, 240, GX_TF_RGB565, GX_TRUE); GX_CopyTex(b->save, GX_FALSE); GX_PixModeSync(); GX_InvalidateTexAll();
     GX_SetCopyFilter(g_rmode->aa, g_rmode->sample_pattern, GX_TRUE, g_rmode->vfilter); b->saved = true; b->read = must; return true;
 }
-static void big_tex(Big *b, u8 wr) { GXTexObj o; GX_InitTexObj(&o, b->save, 320, 240, GX_TF_RGB565, wr, wr, GX_FALSE); GX_LoadTexObj(&o, GX_TEXMAP0); b->read = true; }
+static void big_tex(Big *b, u8 wr) { GXTexObj o; GX_InitTexObj(&o, b->save, b->fs ? 640 : 320, b->fs ? 480 : 240, b->sa ? GX_TF_RGB5A3 : GX_TF_RGB565, wr, wr, GX_FALSE); GX_LoadTexObj(&o, GX_TEXMAP0); b->read = true; }
 static void big_new(Big *b) { if (b->saved && !(b->skip = !b->read)) ; else if (b->skip && b->save) { GX_DrawDone(); xheap_free(s_gheap, b->save); b->save = NULL; } b->saved = b->pend = false; b->ver = ++s_gver; }      // about to change
-static void big_show(Big *b) { big_tex(b, GX_CLAMP); GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE); GX_SetColorUpdate(GX_TRUE); gx_quad(0, 0, 640, 480, 0xffffffff, true); }
+static void big_show(Big *b) { big_tex(b, GX_CLAMP); GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE); GX_SetColorUpdate(GX_TRUE); gx_quad(0, 0, 640, 480, 0xffffffff, true); probe("show", b->key); }
+// Handed over for the TV, and about to change before it was shown: the title takes it for copied, so it is copied now.
+static void big_tv(Big *b) {
+    if (b->key != s_scan || !s_scanned || s_shown || g_latte_skip) return; if (b != s_own && b != s_same) { if (!big_fill(b)) return; if (s_own) big_keep(s_own, false); if (s_same) big_keep(s_same, false); s_own = b; s_same = NULL; big_pf(b->sa); big_show(b); }
+    TRACE("TV copy of %p\n", b->key); GX_SetZCompLoc(GX_TRUE); GX_SetColorUpdate(GX_TRUE); video_copy(); s_shown = true;
+}
 static Big *big_get(const Surf *s) {
     Big *b = big_find(s->img); if (b) { b->w = s->w; b->h = s->h; b->used = ++s_skipd; return b; }
     for (int i = 0; i < 6; i++) if (&s_big[i] != s_own && &s_big[i] != s_same && (!b || !s_big[i].key || s_big[i].used < b->used)) { b = &s_big[i]; if (!b->key) break; }
     if (b->save) { GX_DrawDone(); xheap_free(s_gheap, b->save); } *b = (Big){ .key = s->img, .w = s->w, .h = s->h, .used = ++s_skipd, .ver = ++s_gver }; return b;
 }
 static void big_bind(const Surf *s) {                            // the frame buffer becomes this picture, about to be drawn on
-    Big *b = big_get(s);
-    if (b == s_own) { if (s_same) { big_keep(s_same, false); s_same = NULL; } }
+    Big *b = big_get(s); big_tv(b); bool al = big_al(b);
+    if (al != s_pf && (b == s_own || b == s_same)) { big_keep(b, true); Big *o = b == s_own ? s_same : s_own; if (o) big_keep(o, false); s_own = b; s_same = NULL; big_pf(al); big_show(b); }
+    else if (b == s_own) { if (s_same) { big_keep(s_same, false); s_same = NULL; } }
     else if (b == s_same) { big_keep(s_own, false); s_own = b; s_same = NULL; }
-    else { if (s_own) big_keep(s_own, false); if (s_same) big_keep(s_same, false); s_same = NULL; s_own = b; if (b->saved) big_show(b); else { if (!b->pend) b->skip = false; GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE); GX_SetColorUpdate(GX_TRUE); gx_quad(0, 0, 640, 480, b->pend ? b->clr : 0x000000ff, false); } }      // skip: it was needed after all
+    else { if (s_own) big_keep(s_own, false); if (s_same) big_keep(s_same, false); s_same = NULL; s_own = b; big_pf(al); if (b->saved) { b->again = true; big_show(b); } else { if (!b->pend) b->skip = false; GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE); GX_SetColorUpdate(GX_TRUE); gx_quad(0, 0, 640, 480, b->pend ? b->clr : al ? 0 : 0x000000ff, false); } }      // skip: it was needed after all
     big_new(b); b->empty = false;
 }
 static void big_depth(const u8 *k) {
@@ -63,24 +86,30 @@ static void big_depth(const u8 *k) {
     Mtx m; guMtxIdentity(m); m[2][3] = -z; gx_quad(0, 0, 0, 0, 0, false); GX_LoadPosMtxImm(m, GX_PNMTX0);
     GX_Begin(GX_QUADS, GX_VTXFMT5, 4); GX_Position2f32(0, 0); GX_Color1u32(0); GX_Position2f32(640, 0); GX_Color1u32(0); GX_Position2f32(640, 480); GX_Color1u32(0); GX_Position2f32(0, 480); GX_Color1u32(0); GX_End();
 }
-static void big_zclear(const u8 *k, float z) { TRACE("ZCLEAR %p %f (edb %p)\n", k, z, s_edb); int i = 0; while (i < 4 && s_zc[i].key != k) i++; if (i == 4) { for (i = 0; i < 3 && s_zc[i].key; i++); if (i == 3) i = s_skipd & 3; } s_zc[i].key = k; s_zc[i].z = z; s_zc[i].todo = true; }
-static void big_clear(const Surf *s, const float *c) { TRACE("CLEAR %p %.2f %.2f %.2f\n", s->img, c[0], c[1], c[2]);
-    Big *b = big_get(s); u32 v = 0; for (int i = 0; i < 4; i++) v = v << 8 | (i < 3 && s->flags & 4 ? s_enc[c[i] <= 0 ? 0 : c[i] >= 1 ? 1024 : (int)(c[i] * 1024)] : clamp255(c[i]));
-    if (!s_own || (b == s_own && !s_same)) { s_own = b; big_new(b); b->layer = b->empty = c[3] <= 0; GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE); GX_SetColorUpdate(GX_TRUE); gx_quad(0, 0, 640, 480, v, false); return; }
+static void big_zclear(const u8 *k, float z) { chunk_end(); TRACE("ZCLEAR %p %f (edb %p)\n", k, z, s_edb); int i = 0; while (i < 4 && s_zc[i].key != k) i++; if (i == 4) { for (i = 0; i < 3 && s_zc[i].key; i++); if (i == 3) i = s_skipd & 3; } s_zc[i].key = k; s_zc[i].z = z; s_zc[i].todo = true; }
+static void big_clear(const Surf *s, const float *c) { chunk_end(); TRACE("CLEAR %p %.2f %.2f %.2f\n", s->img, c[0], c[1], c[2]);
+    Big *b = big_get(s); big_tv(b); u32 v = 0; for (int i = 0; i < 4; i++) v = v << 8 | (i < 3 && s->flags & 4 ? s_enc[c[i] <= 0 ? 0 : c[i] >= 1 ? 1024 : (int)(c[i] * 1024)] : clamp255(c[i]));
+    if (!s_own || (b == s_own && !s_same)) { s_own = b; big_new(b); b->layer = b->empty = c[3] <= 0; big_pf(big_al(b)); GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE); GX_SetColorUpdate(GX_TRUE); gx_quad(0, 0, 640, 480, v, false); return; }
     if (b == s_own) { s_own = s_same; s_same = NULL; } else if (b == s_same) s_same = NULL;
     big_new(b); b->pend = true; b->clr = v; b->layer = b->empty = c[3] <= 0;
 }
 // The code above wants to read one: it gets a small copy.
 static Target *big_pull(const Surf *s) { if (big_find(s->img)) TRACE("PULL %p\n", s->img);
-    Big *b = big_find(s->img); if (!b) return NULL; Target *t = find(s->img); if (t && b->pulled == b->ver) return t; u64 t0 = PPCGetTickCount();
+    Big *b = big_find(s->img); if (!b) return NULL; Target *t = find(s->img); if (t && b->pulled == b->ver) return t;
     if ((b == s_own || b == s_same) && !big_keep(b, true)) return NULL; if (!big_fill(b)) { b->skip = false; return NULL; } b->read = true; Surf q = *s; q.w = b->w; q.h = b->h; q.fmt = 0x1a; q.flags = 0; if (!(t = target(&q, false))) return NULL; if (!b->saved) return NULL;
-    GX_DrawDone(); s_gsync = s_skipd; const u16 *px = b->save; u32 *d = t->px;
-    for (u32 y = 0; y < t->sh; y++) { u32 v = (y * 2 + 1) * 240 / (t->sh * 2); const u16 *r = px + (v >> 2) * 320 * 4 + (v & 3) * 4; for (u32 x = 0; x < t->sw; x++) { u32 u = (x * 2 + 1) * 320 / (t->sw * 2), c = r[(u >> 2) * 16 + (u & 3)]; *d++ = (c >> 11) * 255 / 31 << 24 | (c >> 5 & 63) * 255 / 63 << 16 | (c & 31) * 255 / 31 << 8 | 255; } }
-    b->pulled = b->ver; s_gpull += PPCGetTickCount() - t0; return t;
+    b->pulled = b->ver; t->lazy = b - s_big + 1; return t;
+}
+static void big_decode(Target *t) {
+    Big *b = &s_big[t->lazy - 1]; t->lazy = 0; if (b->key != t->key || !b->saved) return; u64 t0 = PPCGetTickCount();
+    GX_DrawDone(); s_gsync = s_skipd; const u16 *px = b->save; u32 *d = t->px, tw = b->fs ? 640 : 320, th = b->fs ? 480 : 240;
+    for (u32 y = 0; y < t->sh; y++) { u32 v = (y * 2 + 1) * th / (t->sh * 2); const u16 *r = px + (v >> 2) * tw * 4 + (v & 3) * 4; for (u32 x = 0; x < t->sw; x++) { u32 u = (x * 2 + 1) * tw / (t->sw * 2), c = r[(u >> 2) * 16 + (u & 3)]; if (b->sa) *d++ = c & 0x8000 ? (c >> 10 & 31) * 255 / 31 << 24 | (c >> 5 & 31) * 255 / 31 << 16 | (c & 31) * 255 / 31 << 8 | 255 : (c >> 8 & 15) * 17 << 24 | (c >> 4 & 15) * 17 << 16 | (c & 15) * 17 << 8 | (c >> 12 & 7) * 255 / 7; else *d++ = (c >> 11) * 255 / 31 << 24 | (c >> 5 & 63) * 255 / 63 << 16 | (c & 31) * 255 / 31 << 8 | 255; } }
+    s_gpull += PPCGetTickCount() - t0;
 }
 
 // ---- textures ---------------------------------------------------------------------
 static u32 gt_sum(const Surf *s) { u32 n = s->w * s->h * bits(s->fmt) / 8, h = 1; if (bc(s->fmt)) n /= 16; const u32 *p = (const u32 *)s->img; n /= 4; for (u32 i = 0; i < 16; i++) h = (h << 5 | h >> 27) * 5 + p[n / 16 * i]; return h; }
+// All of a texture's first level: titles hand in the same picture again and again.
+static u32 gt_full(const Surf *s) { u32 n = s->pitch * s->h * bits(s->fmt) / 8, h = 1; if (bc(s->fmt)) n /= 16; const u32 *p = (const u32 *)s->img; if ((u32)p & 3) return 0; for (n /= 16; n--; p += 4) h = (h << 5 | h >> 27) + (p[0] ^ (p[1] << 7 | p[1] >> 25)) * 5 + (p[2] ^ (p[3] << 13 | p[3] >> 19)); return h | 1; }
 static u16 rgb5a3(const u8 *c) { return c[3] >= 0xf0 ? 0x8000 | c[0] >> 3 << 10 | c[1] >> 3 << 5 | c[2] >> 3 : c[3] >> 5 << 12 | c[0] >> 4 << 8 | c[1] >> 4 << 4 | c[2] >> 4; }
 // One texel, swizzled. z: layer; bits 8..10: the one channel wanted + 1; bit 11: resampled to a power of two, which the GPU needs to repeat it.
 #define GZ_POT 0x800
@@ -91,11 +120,13 @@ static void gt_px(Tx *t, const Lv *l, u32 sx, u32 sy, u32 z, u8 *r) {
     case K_RGBA: q = tiled(t, l, sx, sy); break;
     case K_R8: q = tiled(t, l, sx, sy); c[0] = q[0]; c[1] = c[2] = 0; c[3] = 255; q = c; break;
     case K_RG8: q = tiled(t, l, sx, sy); c[0] = q[0]; c[1] = q[1]; c[2] = 0; c[3] = 255; q = c; break;
-    case K_T8: q = (const u8 *)t->t->px + (sy * t->t->sw + sx) * 4; break;
+    case K_T8: q = px8(t->t) + (sy * t->t->sw + sx) * 4; break;
     default: { float f[4]; fetch(t, l, sx, sy, 0, f); for (int k = 0; k < 4; k++) c[k] = clamp255(f[k]); q = c; }
     }
     u8 a[6]; memcpy(a, q, 4); a[4] = 0; a[5] = 255; for (int k = 0; k < 4; k++) r[k] = a[t->m[k]]; if (ch) r[0] = r[1] = r[2] = r[3] = r[ch - 1];
 }
+static inline bool gt_lin(const Tx *t) { const Surf *s = t->s; return t->kind == K_ANY && !t->t && s->fmt == 0x1a && (s->tile <= 1 || s->tile == 16) && s->dim == 1; }      // rows one after the other
+static inline const u8 *plain(const Tx *t, const Lv *l, u32 x, u32 y) { return t->kind == K_ANY ? l->img + (y * (t->s->pitch ? t->s->pitch : t->s->w) + x) * 4 : tiled(t, l, x, y); }
 static void gt_level(Tx *t, const Lv *l, u8 fmt, u32 gw, u32 gh, u32 step, u8 *o, bool aonly, u32 z) {
     if (fmt == GX_TF_CMPR) {
         for (u32 y = 0; y < gh; y += 8) for (u32 x = 0; x < gw; x += 8) for (int k = 0; k < 4; k++, o += 8) {
@@ -103,7 +134,29 @@ static void gt_level(Tx *t, const Lv *l, u8 fmt, u32 gw, u32 gh, u32 step, u8 *o
             o[0] = q[1]; o[1] = q[0]; o[2] = q[3]; o[3] = q[2]; u32 v = *(const u32 *)(q + 4); v = (v & 0x33333333) << 2 | (v >> 2 & 0x33333333); *(u32 *)(o + 4) = (v & 0x0f0f0f0f) << 4 | (v >> 4 & 0x0f0f0f0f); }
         return;
     }
+    if (t->kind == K_T8 && fmt == GX_TF_RGB5A3 && step == 1 && !(z & 0xf00) && t->m[0] < 4 && t->m[1] < 4 && t->m[2] < 4) {        // our own pictures
+        const u8 *px = px8(t->t); u32 sw = t->t->sw, m0 = t->m[0], m1 = t->m[1], m2 = t->m[2], m3 = t->m[3]; u16 *d = (u16 *)o;
+        for (u32 y = 0; y < gh; y += 4) for (u32 x = 0; x < gw; x += 4) for (u32 j = 0; j < 4; j++) { u32 sy = y + j < (u32)l->h ? y + j : (u32)l->h - 1; const u8 *row = px + sy * sw * 4; for (u32 i = 0; i < 4; i++) { u32 sx = x + i < (u32)l->w ? x + i : (u32)l->w - 1; const u8 *c = row + sx * 4; u32 a = m3 < 4 ? c[m3] : m3 == 5 ? 255 : 0;
+            *d++ = a >= 0xf0 ? 0x8000 | c[m0] >> 3 << 10 | c[m1] >> 3 << 5 | c[m2] >> 3 : a >> 5 << 12 | c[m0] >> 4 << 8 | c[m1] >> 4 << 4 | c[m2] >> 4; } }
+        return;
+    }
     u32 bw = fmt == GX_TF_I8 || fmt == GX_TF_I4 ? 8 : 4, th = fmt == GX_TF_I4 ? 8 : 4;
+    // Plain texels: the 64 of an 8x8 tile lie the same way in every tile, so only the tile has to be looked up.
+    if ((t->kind == K_R8 || t->kind == K_RG8 || t->kind == K_RGBA || gt_lin(t)) && step == 1 && !(z & (GZ_POT | 255)) && l->w >= 8 && l->h >= 8 && fmt != GX_TF_I4) {
+        int off[64]; const u8 *b0 = plain(t, l, 0, 0); for (u32 i = 0; i < 64; i++) off[i] = plain(t, l, i & 7, i >> 3) - b0;
+        u32 nb = t->kind == K_R8 ? 1 : t->kind == K_RG8 ? 2 : 4, m[4]; u8 a[6] = { 0, 0, 0, 255, 0, 255 }; for (int k = 0; k < 4; k++) m[k] = t->m[k];
+        u32 ch = z >> 8 & 7; if (ch) m[0] = m[1] = m[2] = m[3] = m[ch - 1]; if (aonly) m[0] = m[3];
+        for (u32 y = 0; y < gh; y += 4) for (u32 x = 0; x < gw; x += bw) {
+            bool in = x + bw <= (u32)l->w && y + 4 <= (u32)l->h; const u8 *b = in ? plain(t, l, x & ~7, y & ~7) : NULL; const int *of = off + (y & 4) * 8 + (x & 4);
+            for (u32 j = 0; j < 4; j++, of += 8) for (u32 i = 0; i < bw; i++) {
+                const u8 *q; if (in) q = b + of[i]; else { u32 sx = x + i < (u32)l->w ? x + i : (u32)l->w - 1, sy = y + j < (u32)l->h ? y + j : (u32)l->h - 1; q = plain(t, l, sx, sy); }
+                if (fmt == GX_TF_I8 && m[0] < nb) { *o++ = q[m[0]]; continue; }
+                if (nb == 4) { a[0] = q[0]; a[1] = q[1]; a[2] = q[2]; a[3] = q[3]; } else { a[0] = q[0]; if (nb == 2) a[1] = q[1]; }
+                if (fmt == GX_TF_I8) *o++ = a[m[0]]; else if (fmt == GX_TF_IA8) { *o++ = a[m[3]]; *o++ = a[m[0]]; }
+                else { u32 r = a[m[0]], g = a[m[1]], bl = a[m[2]], al = a[m[3]]; *(u16 *)o = al >= 0xf0 ? 0x8000 | r >> 3 << 10 | g >> 3 << 5 | bl >> 3 : al >> 5 << 12 | r >> 4 << 8 | g >> 4 << 4 | bl >> 4; o += 2; }
+            } }
+        return;
+    }
     for (u32 y = 0; y < gh; y += th) for (u32 x = 0; x < gw; x += bw) for (u32 j = 0; j < th; j++) for (u32 i = 0; i < bw; i++) {
         u8 r[4];
         if (z & GZ_POT) {                                       // between the four nearest, going round at the edges
@@ -120,6 +173,26 @@ static void gt_level(Tx *t, const Lv *l, u8 fmt, u32 gw, u32 gh, u32 step, u8 *o
     }
 }
 static void stats(Tx *x, float *lo, float *hi);
+// Big plain textures of which the title keeps changing a few places (water and fire among all blocks): each tile of 8 x 8
+// texels has a fingerprint, and only those that changed are converted again. For the two used last.
+#define NTI 2048
+static struct { const void *gx; u32 used, sum[NTI]; } *s_ti;
+static u32 ti_sum(const u8 *b, u32 row) { u32 h = 1; for (int j = 0; j < 8; j++, b += row) for (const u32 *p = (const u32 *)b, *e = p + 8; p < e; p += 4) h = (h << 5 | h >> 27) + (p[0] ^ (p[1] << 7 | p[1] >> 25)) * 5 + (p[2] ^ (p[3] << 13 | p[3] >> 19)); return h; }
+static bool gt_tiles(GTex *t, const Tx *x, bool fresh) {
+    const Lv *l = &x->l[0]; if (x->t || (x->kind != K_RGBA && !gt_lin(x)) || (u32)x->s->img & 3 || t->fmt != GX_TF_RGB5A3 || t->mips != 1 || t->z || t->gw != l->w || t->gh != l->h || (t->gw | t->gh) & 7 || t->gw * t->gh < 128 * 128 || t->gw * t->gh > NTI * 64 || x->s->dim != 1) return false;
+    int m[4]; for (int k = 0; k < 4; k++) if ((m[k] = x->m[k]) > 3) return false;
+    int off[64]; const u8 *b0 = plain(x, l, 0, 0); for (u32 i = 0; i < 64; i++) { off[i] = plain(x, l, i & 7, i >> 3) - b0; if (x->kind != K_ANY && (off[i] < 0 || off[i] > 252)) return false; } const u32 row = x->kind == K_ANY ? off[8] : 32;
+    if (!s_ti) { if (!fresh) return false; s_ti = xheap_alloc(s_heap, 2 * sizeof *s_ti, 32); if (!s_ti) return false; memset(s_ti, 0, 2 * sizeof *s_ti); }
+    int w = s_ti[0].gx == t->gx ? 0 : s_ti[1].gx == t->gx ? 1 : -1; if (!fresh && w < 0) return false; if (w < 0) w = s_ti[1].used < s_ti[0].used; s_ti[w].gx = t->gx; s_ti[w].used = ++s_skipd;
+    if (!fresh && t->used > s_gsync) { GX_DrawDone(); s_gsync = s_skipd; } u32 n = 0; bool any = false;
+    for (u32 ty = 0; ty < t->gh; ty += 8) for (u32 tx = 0; tx < t->gw; tx += 8, n++) {
+        const u8 *b = plain(x, l, tx, ty); u32 h = ti_sum(b, row); if (s_ti[w].sum[n] == h && !fresh) continue; s_ti[w].sum[n] = h; if (fresh) continue; any = true;
+        for (int k = 0; k < 4; k++) { u8 *o = (u8 *)t->gx + ((ty / 4 + (k >> 1)) * (t->gw / 4) + tx / 4 + (k & 1)) * 32; u16 *d = (u16 *)o; const int *of = off + (k >> 1) * 32 + (k & 1) * 4;
+            for (int j = 0; j < 4; j++, of += 8) for (int i = 0; i < 4; i++) { const u8 *q = b + of[i]; u32 r = q[m[0]], g = q[m[1]], bl = q[m[2]], al = q[m[3]]; *d++ = al >= 0xf0 ? 0x8000 | r >> 3 << 10 | g >> 3 << 5 | bl >> 3 : al >> 5 << 12 | r >> 4 << 8 | g >> 4 << 4 | bl >> 4; }
+            DCFlushRange(o, 32); }
+    }
+    if (any) GX_InvalidateTexAll(); return true;
+}
 static GTex *gt_get(u32 unit, u32 z) {
     Surf *s = &L.tex[1][unit]; Tx *x = &s_tx[1][unit]; if (!x->ok) tx_bind(1, unit); if (!s->img) return NULL;
     const Target *tg = x->t; u32 ver = tg ? tg->ver : 0; GTex *t = NULL, *fr = NULL;
@@ -128,6 +201,8 @@ static GTex *gt_get(u32 unit, u32 z) {
     const char *why = !t ? "new" : t->stale ? "stale" : t->ver != ver ? "drawn" : "changed";
 #endif
     if (t && t->check) { t->check = false; if (gt_sum(s) != t->sum) t->stale = true; }
+    if (t && t->stale && !tg && t->ver == ver && s_ti && gt_tiles(t, x, false)) { t->stale = false; t->sum = gt_sum(s); }
+    if (t && t->stale && !tg && t->full && t->ver == ver && gt_full(s) == t->full) t->stale = false;
     if (t && !t->stale && t->ver == ver) { t->used = ++s_skipd; return t; }
     u64 t0 = PPCGetTickCount(); if (t) { gt_drop(t); fr = t; }
     if (!fr) { gt_oldest(); for (int i = 0; i < NGT; i++) if (!s_gt[i].gx) fr = &s_gt[i]; if (!fr) return NULL; }
@@ -136,16 +211,21 @@ static GTex *gt_get(u32 unit, u32 z) {
     #define BYTES(w, h) (fmt == GX_TF_CMPR || fmt == GX_TF_I4 ? (w) * (h) / 2 : fmt == GX_TF_I8 ? (w) * (h) : (w) * (h) * 2)
     #define PADW(w) (fmt == GX_TF_CMPR || fmt == GX_TF_I8 || fmt == GX_TF_I4 ? ((w) + 7) & ~7 : ((w) + 3) & ~3)
     #define PADH(h) (fmt == GX_TF_CMPR || fmt == GX_TF_I4 ? ((h) + 7) & ~7 : ((h) + 3) & ~3)
-    int l0 = 0; u32 step = 1, w0 = s->w; while (l0 + 1 < x->nlev && (x->l[l0].w > 256 || x->l[l0].h > 256 || BYTES(x->l[l0].w, x->l[l0].h) > 70000)) l0++;
+    int l0 = 0; u32 step = 1, w0 = s->w; bool ui = (s->w & (s->w - 1)) || (s->h & (s->h - 1));        // odd sizes: menus and backgrounds, shown one to one on a 1280 wide screen
+    while (l0 + 1 < x->nlev && (ui ? x->l[l0].w > 640 || x->l[l0].h > 480 || BYTES(x->l[l0].w, x->l[l0].h) > 470000 : x->l[l0].w > 256 || x->l[l0].h > 256 || BYTES(x->l[l0].w, x->l[l0].h) > 70000)) l0++;
     if (fmt == GX_TF_I8 && BYTES(x->l[l0].w, x->l[l0].h) > 270000) fmt = GX_TF_I4;       // fonts
     if (s->dim == 5 && aonly && w0 >= 1024) step = 2;
-    while (fmt != GX_TF_CMPR && fmt != GX_TF_I4 && BYTES(x->l[l0].w / step, x->l[l0].h / step) > 270000) step *= 2; if (x->l[l0].w > 1024 || x->l[l0].h > 1024) { if (fmt == GX_TF_CMPR) fmt = GX_TF_RGB5A3; while (x->l[l0].w / step > 1024 || x->l[l0].h / step > 1024 || BYTES(x->l[l0].w / step, x->l[l0].h / step) > 540000) step *= 2; }
+    while (fmt != GX_TF_CMPR && fmt != GX_TF_I4 && BYTES(x->l[l0].w / step, x->l[l0].h / step) > (ui ? 470000 : 270000)) step *= 2; if (x->l[l0].w > 1024 || x->l[l0].h > 1024) { if (fmt == GX_TF_CMPR) fmt = GX_TF_RGB5A3; while (x->l[l0].w / step > 1024 || x->l[l0].h / step > 1024 || BYTES(x->l[l0].w / step, x->l[l0].h / step) > 540000) step *= 2; }
     u32 w = x->l[l0].w / step, h = x->l[l0].h / step; if (!w) w = 1; if (!h) h = 1; if (z & GZ_POT) { step = 1; u32 a = 1, b = 1; while (a < w && a < 512) a *= 2; while (b < h && b < 512) b *= 2; while (BYTES(a, b) > 140000) if (a > b) a /= 2; else b /= 2; w = a; h = b; } bool pot = !(z & GZ_POT) && !(w & (w - 1)) && !(h & (h - 1)); u32 n = 0; int k = 0;
     do { u32 a = w >> k, b = h >> k; if (!a) a = 1; if (!b) b = 1; n += (BYTES(PADW(a), PADH(b)) + 31) & ~31; k++; } while (pot && step == 1 && l0 + k < x->nlev && k < 5 && w >> k && h >> k);
     if (fr->gx) gt_drop(fr); u8 *p = g_room(n); if (!p) return NULL; if (!x->ok) tx_bind(1, unit);
-    *fr = (GTex){ .img = s->img, .ver = ver, .map = s->map, .used = ++s_skipd, .size = n, .w = s->w, .h = s->h, .gw = w, .gh = h, .fmt = fmt, .mips = k, .aonly = aonly, .sfmt = s->fmt, .z = z, .sum = tg ? 0 : gt_sum(s), .gx = p };
+    *fr = (GTex){ .img = s->img, .ver = ver, .map = s->map, .used = ++s_skipd, .size = n, .w = s->w, .h = s->h, .gw = w, .gh = h, .fmt = fmt, .mips = k, .aonly = aonly, .sfmt = s->fmt, .z = z, .sum = tg ? 0 : gt_sum(s), .full = !tg && s->dim == 1 ? gt_full(s) : 0, .gx = p };
     u8 *o = p; for (int i = 0; i < k; i++) { u32 a = w >> i, b = h >> i; if (!a) a = 1; if (!b) b = 1; a = PADW(a); b = PADH(b); gt_level(x, &x->l[l0 + i], fmt, a, b, step, o, aonly, z); o += (BYTES(a, b) + 31) & ~31; }
-    if (!x->ok) tx_bind(1, unit); stats(x, fr->lo, fr->hi); DCFlushRange(p, n); GX_InvalidateTexAll(); s_gtex += PPCGetTickCount() - t0;
+#ifdef FTRACE
+    if (s->fmt == 1) { u32 nz = 0, ff = 0; for (u32 i = 0; i < s->pitch * s->h; i++) nz += !!s->img[i], ff += s->img[i] == 255; SYS_Report("FONT %p %ux%u pitch %u tile %u swz %x map %08x: %u set %u full\n", s->img, s->w, s->h, s->pitch, s->tile, s->swz, (unsigned)s->map, (unsigned)nz, (unsigned)ff);
+        for (u32 y = 0; y < 16; y++) { char b[100]; for (u32 q = 0; q < 96; q++) { u32 v = p[(y / 4 * (w / 8) + q / 8) * 32 + (y & 3) * 8 + (q & 7)]; b[q] = " .:-=+*#%@"[v * 9 / 255]; } b[96] = 0; SYS_Report("FONT |%s|\n", b); } }
+#endif
+    if (!x->ok) tx_bind(1, unit); stats(x, fr->lo, fr->hi); if (!tg) gt_tiles(fr, x, true); DCFlushRange(p, n); GX_InvalidateTexAll(); s_gtex += PPCGetTickCount() - t0;
 #ifdef PROF
     static u32 told; if (told++ < 1500) SYS_Report("GTEX %s %08x %ux%u f%02x k%d z%u -> %ux%u f%x mips %d, %u KB, %u us\n", why, (unsigned)s->img, s->w, s->h, s->fmt, x->kind, (unsigned)z, (unsigned)w, (unsigned)h, fmt, k, (unsigned)n >> 10, (unsigned)PPCTicksToUs(PPCGetTickCount() - t0));
 #endif
@@ -226,19 +306,22 @@ static void light_(PVtx *v) {
 // the others each draw works its colours out in one picture and takes them from here in the next,
 // half of the draws at a time. A draw's place among draws alike tells them apart.
 typedef struct { u32 tag, in, cm, ca; float u, v, u2, v2; } Cc;
-static Cc *s_cc; static u32 s_ckey, s_cin, s_gpic, s_chit, s_csame, s_cmiss; static bool s_cold, s_csoft; static u8 s_nth[256];
-#define NCC 32768                 // a corner has four places
+static Cc *s_cc; static u32 s_ckey, s_ckey0, s_cin, s_gpic, s_chit, s_csame, s_cmiss; static bool s_cold, s_csoft; static u8 s_nth[256];
+#define NCC 8192                 // a corner has four places
 static inline u32 cmix(u32 h, const void *p, u32 n) { const u32 *q = p; for (n /= 4; n--; ) h = (h << 5 | h >> 27) * 5 + *q++; return h; }
 // Corner values: distances (64 and up) count to about 3%, all else exactly. The camera is never quite still.
 static inline u32 cnear(u32 h, const void *p, u32 n) { const u32 *q = p; for (n /= 4; n--; ) { u32 w = *q++; if ((w & 0x7fffffff) >= 0x42800000) w &= ~0x3ffff; h = (h << 5 | h >> 27) * 5 + w; } return h; }
 static void cc_draw(const void *ix, u32 base, u32 count) {
     static u32 was; static bool tried; if (was != s_frame) { was = s_frame; s_gpic++; memset(s_nth, 0, sizeof s_nth); }
-    s_ckey = 0; if (s_gorth || count <= 6 || !s_pick || !s_gtx || L.tex[1][s_pick->unit].dim != 1) return;
-    if (!tried) { tried = true; if ((s_cc = xheap_alloc(s_heap, NCC * sizeof(Cc), 32))) memset(s_cc, 0, NCC * sizeof(Cc)); } if (!s_cc) return;
-    u32 k = ((u32)ix * 31 + base) * 31 + count; k = (k ^ (u32)L.ps.prog) * 0x9E3779B1; k = (k ^ (u32)L.tex[1][s_pick->unit].img ^ (s_pick2 ? (u32)L.tex[1][s_pick2->unit].img >> 3 : 0) ^ s_psh->p.mode) * 0x85EBCA6B;
-    u32 n = s_nth[k >> 24]++; s_ckey = (k ^ n * 0x01000193) | 1; s_cold = !((s_ckey >> 7 ^ s_gpic) & 1);
+    s_ckey = s_ckey0 = 0; bool keep = !s_gorth && s_pick && s_gtx && L.tex[1][s_pick->unit].dim == 1; if (count <= 6 || (!keep && (count < 36 || (s_pick && !s_gtx)))) return;
+    if (!tried) { tried = true; if ((s_cc = xheap_alloc(s_heap, NCC * sizeof(Cc), 32))) memset(s_cc, 0, NCC * sizeof(Cc)); } if (!s_cc) keep = false;
+    u32 k = ((u32)ix * 31 + base) * 31 + count; k = (k ^ (u32)L.ps.prog) * 0x9E3779B1; k = (k ^ (s_pick ? (u32)L.tex[1][s_pick->unit].img : 0) ^ (s_pick2 ? (u32)L.tex[1][s_pick2->unit].img >> 3 : 0) ^ s_psh->p.mode) * 0x85EBCA6B;
+    u32 n = s_nth[k >> 24]++; s_ckey0 = (k ^ n * 0x01000193) | 1; s_ckey = keep ? s_ckey0 : 0; s_cold = !((s_ckey0 >> 7 ^ s_gpic) & 1);
+#ifdef PROF
+    { static u32 told; if ((u32)L.ps.prog == 0x68fcab00 && told++ < 400) SYS_Report("KEY ix %08x base %u count %u pick %08x pick2 %08x mode %x n %u -> %08x ab %08x\n", (unsigned)ix, (unsigned)base, (unsigned)count, s_pick ? (unsigned)L.tex[1][s_pick->unit].img : 0, s_pick2 ? (unsigned)L.tex[1][s_pick2->unit].img : 0, (unsigned)s_psh->p.mode, (unsigned)n, (unsigned)s_ckey, (unsigned)L.ab[0].p); }
+#endif
     // everything the shader reads besides the corner itself
-    u32 h = cmix(0x811c9dc5, &s_psh->p, sizeof s_psh->p); h = h * 31 + s_psh->sum; h = h * 31 + (s_gsrgb | s_gcut << 1 | s_gfa << 2); h = cmix(h, &s_gconst, 4); h = cmix(h, s_gtx->lo, 16); h = cmix(h, s_gtx->hi, 16); if (s_pick2) { h = cmix(h, s_gl2, 16); h = cmix(h, s_gh2, 16); }
+    u32 h = cmix(0x811c9dc5, &s_psh->p, sizeof s_psh->p); h = h * 31 + s_psh->sum; h = h * 31 + (s_gsrgb | s_gcut << 1 | s_gfa << 2); h = cmix(h, &s_gconst, 4); if (s_gtx) { h = cmix(h, s_gtx->lo, 16); h = cmix(h, s_gtx->hi, 16); } if (s_pick2) { h = cmix(h, s_gl2, 16); h = cmix(h, s_gh2, 16); }
     s_csoft = false; bool ok = !s_psh->rel; for (u32 i = 0; i < 256; i++) if (s_psh->ur[i >> 5] >> (i & 31) & 1) h = cmix(h, L.ur[1][i], 16);
     for (int i = 0; i < s_psh->ncf; i++) { const Cf *c = &s_psh->cf[i]; if (c->type == C_VTX) ok = false; for (int q = 0; q < 2; q++) if (c->kc && c->km[q]) h = cmix(h, &c->kc[q * 128], c->km[q] == 1 ? 256 : 512);
         if (c->type == C_TEX) for (u32 q = 0; q < c->n; q++) { const Tex *t = &c->t[q]; Tx *x = &s_tx[1][t->unit]; if (t->op < 2) { ok = false; continue; } if (!x->ok) tx_bind(1, t->unit); h = cmix(h, &L.tex[1][t->unit], sizeof(Surf)); h = cmix(h, L.smp[1][t->su], 12); if (x->t && x->t->depth) s_csoft = true; else if (x->t) h = h * 31 + (x->t->sum ? x->t->sum : x->t->ver); } }
@@ -266,10 +349,10 @@ static void light(PVtx *v) {
     if (!v->lit && s_pick2) verify(v); else if (!v->lit) verify1(v);
 #endif
     if (v->lit) return; if (!s_ckey) { light_(v); return; }
-    u32 h = (s_ckey ^ v->idx) * 0x9E3779B1, tag = (s_ckey * 0x85EBCA6B ^ v->idx * 0x01000193) & ~255u, in = 0; Cc *a = &s_cc[(h >> 19) * 4], *c = NULL; for (int i = 0; i < 4; i++) if ((a[i].tag ^ tag) < 256) { c = &a[i]; break; }
+    u32 h = (s_ckey ^ v->idx) * 0x9E3779B1, tag = (s_ckey * 0x85EBCA6B ^ v->idx * 0x01000193) & ~255u, in = 0; Cc *a = &s_cc[(h >> 21) * 4], *c = NULL; for (int i = 0; i < 4; i++) if ((a[i].tag ^ tag) < 256) { c = &a[i]; break; }
     if (s_cin) { in = cnear(s_cin, v->par, s_npar * 16); if (L.ps.in0 >> 8 & 1) in = cmix(in, v->p, 16); in |= 1; }
     bool due = s_csoft && !((h >> 5 ^ s_gpic) & 3);              // shadow maps are new in every picture: a quarter of the corners look again each time
-    if (c && ((in && c->in == in && !due) || (!s_cold && (c->tag & 255) == ((s_gpic - 1) & 255)))) {
+    if (c && ((in && c->in == in && !due) || ((u8)(s_gpic - c->tag) < 6 && ((h >> 5 ^ s_gpic) & 3)))) {
         if (c->in == in && in && !due) { c->tag = tag | (s_gpic & 255); s_csame++; } else s_chit++;
         v->lit = true; v->cm = c->cm; v->ca = c->ca; v->u = c->u; v->v = c->v; v->u2 = c->u2; v->v2 = c->v2; v->layer = 0; return;
     }
@@ -300,6 +383,9 @@ static void gt_load(const GTex *gt, const Tex *tx, u8 map) {
     GX_InitTexObj(&o, gt->gx, gt->gw, gt->gh, gt->fmt, px ? wm[sm & 7] : GX_CLAMP, py ? wm[sm >> 3 & 7] : GX_CLAMP, mip); GX_InitTexObjLOD(&o, mip ? GX_LIN_MIP_LIN : GX_LINEAR, GX_LINEAR, 0, mip ? gt->mips - 1 : 0, 0, GX_FALSE, mip, GX_ANISO_1); GX_LoadTexObj(&o, map); s_begin = true;
 }
 static void gtri(const PVtx *a, const PVtx *b, const PVtx *c) {
+#ifdef FTRACE
+    if (s_trace) for (int i = 0; i < 3; i++) { const PVtx *v = i ? i == 1 ? b : c : a; TRACE("   v%d p %.3f %.3f %.3f %.3f par %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f\n", i, v->p[0], v->p[1], v->p[2], v->p[3], v->par[0][0], v->par[0][1], v->par[0][2], v->par[0][3], v->par[1][0], v->par[1][1], v->par[1][2], v->par[1][3]); }
+#endif
     VN(0);
     float aw = a->p[3], bw = b->p[3], cw = c->p[3];
     for (int k = 0; k < 2; k++) if ((a->p[k] > aw && b->p[k] > bw && c->p[k] > cw) || (a->p[k] < -aw && b->p[k] < -bw && c->p[k] < -cw)) { VN(1); return; }
@@ -312,6 +398,9 @@ static void gtri(const PVtx *a, const PVtx *b, const PVtx *c) {
     }
     else if (s_gdiv) return;
     TIMED(2, light((PVtx *)a); light((PVtx *)b); light((PVtx *)c)); if (!(++s_gtris & 127)) fifo_wait();
+#ifdef FTRACE
+    if (s_trace) TRACE("   cm %08x ca %08x uv %.3f %.3f\n", (unsigned)a->cm, (unsigned)a->ca, a->u, a->v);
+#endif
     if (a->layer != s_layer) { GTex *t = gt_get(s_pick->unit, a->layer); if (!t) return; s_layer = a->layer; gt_load(t, s_pick, GX_TEXMAP0); }
     if (s_begin) { GX_Begin(GX_TRIANGLES, GX_VTXFMT6, 3); s_begin = false; } else { wgPipe->U8 = GX_TRIANGLES | GX_VTXFMT6; wgPipe->U16 = 3; } emit((PVtx *)a); emit((PVtx *)b); emit((PVtx *)c);
 }
@@ -408,9 +497,179 @@ static bool audit(const PVtx *c, bool bl) {
 }
 static const u8 k_cmp[8] = { GX_NEVER, GX_LESS, GX_EQUAL, GX_LEQUAL, GX_GREATER, GX_NEQUAL, GX_GEQUAL, GX_ALWAYS };
 static u8 k_fac(u32 m, bool src) { switch (m) { case 0: case 7: return GX_BL_ZERO; case 4: case 19: return GX_BL_SRCALPHA; case 5: case 20: return GX_BL_INVSRCALPHA; case 2: return src ? GX_BL_ONE : GX_BL_SRCCLR; case 3: return src ? GX_BL_ZERO : GX_BL_INVSRCCLR; case 8: return src ? GX_BL_DSTCLR : GX_BL_ONE; case 9: return src ? GX_BL_INVDSTCLR : GX_BL_ZERO; default: return GX_BL_ONE; } }
+// ---- things that stay what they are -------------------------------------------------
+// Most of a scene is the same corners in every picture, seen through another matrix. Such a draw is
+// kept the way the GPU likes it: corners with their colours, and a display list. From then on the
+// CPU finds the matrix (lin_fit), looks at a few corners, and the GPU does the rest. Colours follow
+// in turn, some corners a picture; all at once if those looked at have changed much.
+typedef struct __attribute__((packed)) { u32 cm, ca; s16 p[3], t[4]; } RV;      // places in steps of the thing's size; the last two only with two textures
+#define RST(two) ((two) ? 22 : 18)
+typedef struct { const void *ix, *vs, *fs, *ps, *pos; u32 base, count, mode, nth, how, in, sum, nv, lo, used, seen, cur, dln, ext; u8 *v, *dl; u16 *src; float bb[2][3], pk[3], to[4], tk[4]; u8 st, bad; bool wrote; } Rep;
+#define NREP 384
+static Rep s_rp[NREP]; static void *s_rheap; static bool s_rno; static u32 s_rpic, s_rbuild, s_rfresh, s_rst[6];      // st: drawn, off the screen, built, corners worked out, no room, triangles
+static bool in_gpu(const void *p) { return g_gpu.size && (u32)p - (u32)g_gpu.base < g_gpu.size; }
+static void rep_free(void *p) { if (p) xheap_free(in_gpu(p) ? s_gheap : s_rheap, p); }
+static void rep_drop(Rep *r) { rep_free(r->v); rep_free(r->dl); rep_free(r->src); r->v = r->dl = NULL; r->src = NULL; }
+static inline u32 rep_at(const Rep *r, u32 i) { return r->lo + (r->src ? r->src[i] : i); }        // corner i's place in the title's buffer
+static bool rep_old(void) { Rep *o = NULL; for (int i = 0; i < NREP; i++) { Rep *r = &s_rp[i]; if (r->v && s_gpic - r->used > 2 && (!o || r->used < o->used)) o = r; } if (!o) return false; rep_drop(o); return true; }
+static void *rep_room(u32 n) {                                   // our own, then what textures leave free, then in place of the oldest
+    for (;;) { void *p = xheap_alloc(s_rheap, n, 32); if (p) return p; unsigned all; if (in_gpu(s_gheap)) { u32 used = xheap_used(s_gheap, &all); if (all - used > n + 200 * 1024 && (p = xheap_alloc(s_gheap, n, 32))) return p;
+            GTex *o = NULL; for (int i = 0; i < NGT; i++) { GTex *t = &s_gt[i]; if (t->gx && t->used <= s_pic[1] && (!o || t->used < o->used)) o = t; } if (o) { gt_drop(o); continue; } }        // textures not seen in two pictures
+        if (!rep_old()) return NULL; }
+}
+static bool rep_yield(void) { Rep *o = NULL; for (int i = 0; i < NREP; i++) { Rep *r = &s_rp[i]; if (r->v && r->used != s_gpic && (in_gpu(r->v) || in_gpu(r->dl)) && (!o || r->used < o->used)) o = r; } if (!o) return false; rep_drop(o); o->bad = 30; return true; }
+// Where in memory anything lies that is kept, as one stretch: titles report every little thing they write, mostly elsewhere.
+static u32 s_rlo, s_rhi; static bool s_rnew = true;
+static bool rep_near(const u8 *p, u32 n) {
+    if (s_rnew) { s_rnew = false; s_rlo = ~0u; s_rhi = 0; for (int i = 0; i < NREP; i++) { const Rep *r = &s_rp[i]; if (!r->v) continue; u32 a = (u32)r->pos, b = (u32)r->ix; if (a < s_rlo) s_rlo = a; if (a + r->ext + 1 > s_rhi) s_rhi = a + r->ext + 1; if (b) { if (b < s_rlo) s_rlo = b; if (b + r->count * 4 + 1 > s_rhi) s_rhi = b + r->count * 4 + 1; } } }
+    return !p || ((u32)p < s_rhi && (n > s_rlo || (u32)p + n >= s_rlo));
+}
+static void rep_wrote(const u8 *p, u32 n) { if (!rep_near(p, n)) return; for (int i = 0; i < NREP; i++) { Rep *r = &s_rp[i]; if (r->v && (!p || (u32)((const u8 *)r->pos - p) < n || (u32)((const u8 *)r->ix - p) < n || (u32)(p - (const u8 *)r->pos) < r->ext || (u32)(p - (const u8 *)r->ix) < r->count * 4)) r->wrote = true; } }
+static u32 rep_sum(const Rep *r, u32 type, bool all) {
+    u32 h = 7, step = all ? 1 : r->nv / 8 + 1; float q[3]; for (u32 i = 0; i < r->nv; i += step) if (lin_pos(rep_at(r, i), q)) h = cmix(h, q, 12);
+    if (r->ix) { step = all ? 1 : r->count / 8 + 1; for (u32 i = 0; i < r->count; i += step) h = h * 31 + index_at(r->ix, type, i); } return h;
+}
+static inline void rep_pos(const Rep *r, const float *p, s16 *o) { for (int k = 0; k < 3; k++) o[k] = r->pk[k] > 0 ? (int)((p[k] - r->bb[0][k]) / r->pk[k] + .5f) - 32767 : 0; }
+static inline bool rep_tex(const Rep *r, const float *t, s16 *o, int n) { for (int k = 0; k < n; k++) { float f = (t[k] - r->to[k]) / r->tk[k]; if (!(f > -32700 && f < 32700)) return false; o[k] = (int)(f + (f < 0 ? -.5f : .5f)); } return true; }
+static bool rep_corner(Rep *r, u32 i) {                          // one corner's colours and texture places
+    PVtx *v = (PVtx *)vertex(rep_at(r, i), 0); if (!s_lin.on) return false; light_(v); s_rst[3]++; RV *o = (RV *)(r->v + i * r->st); o->cm = v->cm; o->ca = v->ca; return rep_tex(r, &v->u, o->t, s_pick2 ? 4 : 2);
+}
+// Triangles in a row that share an edge become a strip.
+static u8 *s_ro, *s_re; static bool s_rwide;
+static inline void rput(u32 i) { int n = s_pick2 ? 5 : 4; if (s_ro + 12 > s_re) { s_ro = s_re + 1; return; } if (s_rwide) for (; n--; s_ro += 2) *(u16 *)s_ro = i; else while (n--) *s_ro++ = i; }
+static u8 *s_rhead; static u32 s_rn;
+static void rhead(u8 kind) { if (s_ro + 3 > s_re) { s_ro = s_re + 1; return; } s_ro[0] = kind | GX_VTXFMT6; s_rhead = s_ro + 1; s_ro += 3; s_rn = 0; }
+static void rclose(void) { if (s_rhead) { s_rhead[0] = s_rn >> 8; s_rhead[1] = s_rn; } s_rhead = NULL; }
+static u16 *s_rmap;
+static u32 rep_list(const Rep *r, u32 type) {
+    #define RI(i) ({ u32 z_ = (r->ix ? index_at(r->ix, type, (i)) + r->base : (i) + r->base) - r->lo; s_rmap ? s_rmap[z_] : z_; })
+    s_rhead = NULL;
+    if (r->mode != 4) { u32 cut = type == 4 ? 0xffff : L.restart; bool on = false; for (u32 i = 0; i < r->count && s_ro <= s_re; i++) { if (r->ix && index_at(r->ix, type, i) == cut) { rclose(); on = false; continue; } if (!on) { rhead(r->mode == 5 ? GX_TRIANGLEFAN : GX_TRIANGLESTRIP); on = true; } rput(RI(i)); s_rn++; } rclose(); return 0; }
+    // The triangle that goes on may be among the next few, unless the order counts (see-through things).
+    u32 n = r->count / 3, k = 0, win = L.colorc >> 8 & 1 ? 1 : 48; bool loose = false; static u8 used_[8192]; if (n > 65536) { s_ro = s_re + 1; return 0; } memset(used_, 0, (n + 7) / 8);
+    #define USED(i) (used_[(i) >> 3] >> ((i) & 7) & 1)
+    #define TAKE_(i) (used_[(i) >> 3] |= 1 << ((i) & 7))
+    #define NEXT(x, y) ({ int q_ = -1; for (u32 i_ = k; i_ < n && i_ <= k + win && q_ < 0; i_++) if (!USED(i_)) { u32 e_[3] = { RI(i_ * 3), RI(i_ * 3 + 1), RI(i_ * 3 + 2) }; for (int j_ = 0; j_ < 3; j_++) if (e_[j_] == (x) && e_[(j_ + 1) % 3] == (y)) { q_ = i_; d = e_[(j_ + 2) % 3]; } } q_; })
+    for (; k < n && s_ro <= s_re; k++) {
+        if (USED(k)) continue; TAKE_(k); u32 t[3] = { RI(k * 3), RI(k * 3 + 1), RI(k * 3 + 2) }; int turn = -1; u32 d = 0;
+        for (int j = 0; j < 3 && turn < 0; j++) if (NEXT(t[(j + 2) % 3], t[(j + 1) % 3]) >= 0) turn = j;
+        if (turn < 0) { if (!loose || s_rn > 60000) { rclose(); rhead(GX_TRIANGLES); loose = true; } for (int j = 0; j < 3; j++) rput(t[j]); s_rn += 3; continue; }
+        rclose(); rhead(GX_TRIANGLESTRIP); loose = false; u32 a = t[(turn + 1) % 3], b = t[(turn + 2) % 3]; rput(t[turn]); rput(a); rput(b); s_rn = 3; bool odd = true; int q;
+        while (s_ro <= s_re && s_rn < 60000 && (q = odd ? NEXT(b, a) : NEXT(a, b)) >= 0) { TAKE_(q); rput(d); s_rn++; a = b; b = d; odd = !odd; while (win == 1 && k + 1 < n && USED(k + 1)) k++; }
+    }
+    rclose(); return 0;
+}
+#ifdef PROF
+#define WHYBAD(i) do { static u32 told_; if (told_++ < 60) SYS_Report("BAD %d: ps %08x vs %08x n%u nv %u\n", i, (unsigned)r->ps, (unsigned)r->vs, (unsigned)r->count, (unsigned)r->nv); } while (0)
+#else
+#define WHYBAD(i) (void)0
+#endif
+static bool rep_build(Rep *r, u32 type) {
+    u32 lo = ~0u, hi = 0, cut = type == 4 ? 0xffff : L.restart; if (r->ix) { for (u32 i = 0; i < r->count; i++) { u32 q = index_at(r->ix, type, i); if (r->mode == 6 && q == cut) continue; if (q < lo) lo = q; if (q > hi) hi = q; } } else { lo = 0; hi = r->count - 1; }
+    if (hi < lo || hi - lo >= 65535) { WHYBAD(1); r->bad = 255; return false; } r->lo = lo + r->base; r->nv = hi - lo + 1; if (s_rbuild < 1000) return false;
+    // Only a part of a big buffer: just the corners in use, and where they are.
+    s_rmap = NULL; if (r->ix) { static u8 on[8192]; memset(on, 0, sizeof on); u32 n = 0; for (u32 i = 0; i < r->count; i++) { u32 q = index_at(r->ix, type, i); if (r->mode == 6 && q == cut) continue; q -= lo; if (!(on[q >> 3] >> (q & 7) & 1)) { on[q >> 3] |= 1 << (q & 7); n++; } }
+        if (n < r->nv - r->nv / 8) { if (!(s_rmap = rep_room(r->nv * 2)) || !(r->src = rep_room(n * 2))) { rep_free(s_rmap); s_rmap = NULL; s_rst[4]++; WHYBAD(8); r->bad = 25; return false; } u32 k = 0; for (u32 q = 0; q < r->nv; q++) if (on[q >> 3] >> (q & 7) & 1) { s_rmap[q] = k; r->src[k++] = q; } r->nv = n; } }
+    if (r->nv > s_rbuild && s_rbuild < 6000) { rep_free(s_rmap); s_rmap = NULL; rep_drop(r); return false; } r->st = RST(s_pick2); s_rwide = r->nv > 256;
+    if (!(r->v = rep_room(r->nv * r->st))) { rep_free(s_rmap); s_rmap = NULL; s_rst[4]++; WHYBAD(8); rep_drop(r); r->bad = 25; return false; } u32 most = r->count * (s_pick2 ? 5 : 4) * (s_rwide ? 2 : 1) + 1024; if (!(r->dl = rep_room(most))) { most = most * 5 / 8; if (!(r->dl = rep_room(most))) { rep_free(s_rmap); s_rmap = NULL; s_rst[4]++; WHYBAD(8); rep_drop(r); r->bad = 25; return false; } }
+    s_ro = r->dl; s_re = r->dl + most - 32; rep_list(r, type); rep_free(s_rmap); s_rmap = NULL; if (s_ro > s_re) { WHYBAD(2); r->bad += 60; rep_drop(r); return false; } while ((u32)s_ro & 31) *s_ro++ = 0; r->dln = s_ro - r->dl;
+    { void *p = xheap_alloc(s_rheap, r->dln, 32); if (p) { memcpy(p, r->dl, r->dln); rep_free(r->dl); r->dl = p; } } DCFlushRange(r->dl, r->dln);
+    for (int k = 0; k < 3; k++) { r->bb[0][k] = 1e30f; r->bb[1][k] = -1e30f; }
+    for (u32 i = 0; i < r->nv; i++) { float q[3]; if (!lin_pos(rep_at(r, i), q)) goto no; for (int k = 0; k < 3; k++) { if (q[k] < r->bb[0][k]) r->bb[0][k] = q[k]; if (q[k] > r->bb[1][k]) r->bb[1][k] = q[k]; } }
+    for (int k = 0; k < 3; k++) r->pk[k] = (r->bb[1][k] - r->bb[0][k]) / 65534;
+    { int nt = s_pick2 ? 4 : 2; float lo[4] = { 1e30f, 1e30f, 1e30f, 1e30f }, hi[4] = { -1e30f, -1e30f, -1e30f, -1e30f }, *t = rep_room(r->nv * nt * 4); if (!t) { s_rst[4]++; WHYBAD(8); rep_drop(r); r->bad = 25; return false; }
+      for (u32 i = 0; i < r->nv; i++) { RV *o = (RV *)(r->v + i * r->st); float q[3]; const PVtx *v = vertex(rep_at(r, i), 0); if (!s_lin.on) { rep_free(t); goto no; } light_((PVtx *)v); s_rst[3]++; lin_pos(rep_at(r, i), q); rep_pos(r, q, o->p); o->cm = v->cm; o->ca = v->ca; for (int k = 0; k < nt; k++) { float f = (&v->u)[k]; if (!(f > -1e6f && f < 1e6f)) f = 0; t[i * nt + k] = f; if (f < lo[k]) lo[k] = f; if (f > hi[k]) hi[k] = f; } }
+      for (int k = 0; k < nt; k++) { r->to[k] = (lo[k] + hi[k]) / 2; r->tk[k] = ((hi[k] - lo[k]) * 1.5f + 1) / 65400; } for (u32 i = 0; i < r->nv; i++) rep_tex(r, &t[i * nt], ((RV *)(r->v + i * r->st))->t, nt); rep_free(t); }
+#ifdef PROF
+    SYS_Report("KEEP ps %08x mode %u n%u: %u corners, list %u, %u KB\n", (unsigned)r->ps, (unsigned)r->mode, (unsigned)r->count, (unsigned)r->nv, (unsigned)r->dln, (unsigned)(r->nv * r->st + r->dln) >> 10);
+#endif
+    DCFlushRange(r->v, r->nv * r->st); GX_InvVtxCache(); s_rbuild = s_rbuild > r->nv ? s_rbuild - r->nv : 0; r->sum = rep_sum(r, type, false); r->in = s_cin; r->cur = 0; r->wrote = false; r->ext = s_at[s_lin.at].size; s_rnew = true; s_rst[2]++; return true;
+    no: WHYBAD(3); r->bad = 60; rep_drop(r); return false;
+}
+static int far8(u32 a, u32 b) { int m = 0; for (int i = 0; i < 32; i += 8) { int d = (int)(a >> i & 255) - (int)(b >> i & 255); if (d < 0) d = -d; if (d > m) m = d; } return m; }
+// True: drawn, or nothing of it to be seen. The state is all set but for matrix, corners and culling.
+#ifdef PROF
+static u32 s_no[32][2], s_nocount;
+#define NO(i) (s_no[i][0]++, s_no[i][1] += s_nocount, false)
+#else
+#define NO(i) false
+#endif
+static bool rep_draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 inst, float w0, float z0, float w1, float z1) {
+#ifdef PROF
+    s_nocount = count;
+#endif
+    if (s_rno || count < 36 || inst > 1 || (mode != 4 && mode != 5 && mode != 6) || !s_ckey0 || (s_pick && L.tex[1][s_pick->unit].dim != 1)) return NO(1);
+    if (!s_rheap) { u32 n = 1000 * 1024; void *p = NULL; while (n >= 400 * 1024 && !(p = xheap_alloc(s_heap, n, 32))) n -= 100 * 1024; if (!p) { s_rno = true; return NO(2); } s_rheap = xheap_create(p, n); if (!s_rheap) { s_rno = true; return NO(3); } LOG("kept geometry: %u KB", (unsigned)n >> 10); }
+    if (s_rpic != s_gpic) { s_rpic = s_gpic; s_rbuild = 6000; s_rfresh = 900; }
+    // The same one as before?
+    u32 how = cmix(7, &s_psh->p, sizeof s_psh->p) * 31 + (s_gcut | s_gsrgb << 1); if (s_gtx) { how = cmix(how, s_gtx->lo, 16); how = cmix(how, s_gtx->hi, 16); } if (s_pick2) { how = cmix(how, s_gl2, 16); how = cmix(how, s_gh2, 16); }
+    Rep *r = NULL, *fr = NULL; for (int i = 0; i < NREP; i++) { Rep *q = &s_rp[i]; if (q->nth == s_ckey0 && q->ix == ix && q->base == base && q->count == count && q->vs == L.vs.prog && q->ps == L.ps.prog && q->fs == L.fs && q->mode == mode) { r = q; break; } if (!q->v && (!fr || q->used < fr->used)) fr = q; }
+    if (!r) { if (!fr) return NO(4); *fr = (Rep){ .ix = ix, .vs = L.vs.prog, .fs = L.fs, .ps = L.ps.prog, .base = base, .count = count, .mode = mode, .nth = s_ckey0, .used = s_gpic }; return NO(5); }      // only what is seen again is kept
+    if (r->used == s_gpic) return NO(6); r->used = s_gpic; if (r->bad) { r->bad--; return NO(7); }
+    lin_start(count, type, ix, base, inst, true); if (!s_lin.on) { WHYBAD(4); r->bad = 40; return NO(8); } const float (*m)[4] = (const float (*)[4])s_lin.m;
+    float a = s_ga, b = s_gb; if (s_gdiv) { double dz = s_gz; if (!s_za) return NO(9); a = s_za + dz; b = z0 - s_za * w0; if (fabs(z1 - (s_za * w1 + b)) > 2e-5 * fabsf(w1)) return NO(10); }
+    s_rnew |= r->pos != s_at[s_lin.at].p; r->pos = s_at[s_lin.at].p;
+    if (r->v && (r->how != how || r->st != RST(s_pick2) || rep_sum(r, type, false) != r->sum)) rep_drop(r);
+    if (r->v && r->wrote) { r->wrote = false; bool same = true; float q[3]; for (u32 i = 0; i < r->nv && same; i++) { s16 o[3]; same = lin_pos(rep_at(r, i), q); if (same) rep_pos(r, q, o); same = same && !memcmp(o, ((RV *)(r->v + i * r->st))->p, 6); } if (!same) { rep_drop(r); WHYBAD(5); r->bad = 20; return NO(11); } }
+    bool fresh = false; if (!r->v) { r->how = how; if (!rep_build(r, type)) return NO(12); fresh = true; }
+    u32 out = 63; for (int i = 0; i < 8; i++) { float c[4]; for (int k = 0; k < 4; k++) c[k] = r->bb[i & 1][0] * m[k][0] + r->bb[i >> 1 & 1][1] * m[k][1] + r->bb[i >> 2][2] * m[k][2] + m[k][3]; float w = c[3]; out &= (c[0] > w) | (c[0] < -w) << 1 | (c[1] > w) << 2 | (c[1] < -w) << 3 | (c[2] > w) << 4 | (c[2] < -w) << 5; }
+    if (out) { s_rst[1]++; return true; }
+    // Has anything changed? Two corners, others each time.
+    Mtx tm[2]; bool slide = false; float sl[4] = { 0 };
+    if (!fresh) {
+        float d[2][4]; int off = 0; bool wild = false; u32 pr[2] = { (s_gpic * 37) % r->nv, (s_gpic * 37 + r->nv / 2) % r->nv }; u32 lo = ~0u, hi = 0;
+        for (int i = 0; i < 2; i++) { const RV was = *(RV *)(r->v + pr[i] * r->st); s_vi[(rep_at(r, pr[i])) & (NVC - 1)] = ~0u; PVtx *v = (PVtx *)vertex(rep_at(r, pr[i]), 0); if (!s_lin.on) { rep_drop(r); WHYBAD(6); r->bad = 60; return NO(13); } light_(v); s_rst[3]++; int e = far8(was.cm, v->cm); if (e > off) off = e; e = far8(was.ca, v->ca); if (e > off) off = e; for (int k = 0; k < 4; k++) d[i][k] = k > 1 && !s_pick2 ? 0 : (&v->u)[k] - (was.t[k] * r->tk[k] + r->to[k]); }
+        for (int k = 0; k < 4; k++) { if (fabsf(d[0][k] - d[1][k]) > .004f) wild = true; if (fabsf(d[0][k]) > .0005f + r->tk[k]) slide = true; }
+        // moving textures: the matrix of the texture does it, until the corners have their turn
+        bool same = r->in == s_cin && s_cin && !off && !slide && !wild; u32 n = 0;
+        if (wild || (slide && off > 24)) { n = r->nv; slide = false; } else if (slide) { memcpy(sl, d[0], 16); if (off > 3) { n = r->nv; slide = false; memset(sl, 0, 16); } }
+        else if (off > 40) n = r->nv; else if (off > 12) n = r->nv / 3 + 1; else if (!same) n = r->nv / (s_csoft ? 6 : 16) + 1;
+        if (n && slide) n = 0; if (n < r->nv && n > s_rfresh) n = s_rfresh;
+        for (u32 left = r->nv; n && left; left--) { u32 i = r->cur; if (++r->cur >= r->nv) { r->cur = 0; r->in = s_cin; } const LVtx *q = lin_vtx(rep_at(r, i)); if (q->out & 63 && n < r->nv) continue; if (!rep_corner(r, i)) { rep_drop(r); if (!s_lin.on) { WHYBAD(7); r->bad = 60; } return NO(14); } if (i < lo) lo = i; if (i > hi) hi = i; n--; if (s_rfresh) s_rfresh--; }
+        if (lo <= hi) { DCFlushRange((void *)((u32)(r->v + lo * r->st) & ~31), (hi - lo + 1) * r->st + 64); GX_InvVtxCache(); }
+    }
+    Mtx44 p; Mtx e; memset(p, 0, sizeof p); p[0][0] = p[1][1] = 1; for (int i = 0; i < 3; i++) { const float *q = i < 2 ? m[i] : s_gorth ? m[2] : m[3]; float sg = i == 2 && !s_gorth ? -1 : 1, t = q[3]; for (int k = 0; k < 3; k++) { e[i][k] = q[k] * r->pk[k] * sg; t += q[k] * (r->bb[0][k] + 32767 * r->pk[k]); } e[i][3] = t * sg; }
+    if (s_gorth) { e[2][3] += s_gz; p[2][2] = .5f; p[2][3] = -.5f; p[3][3] = 1; GX_LoadProjectionMtx(p, GX_ORTHOGRAPHIC); } else { p[2][2] = (1 - a) / 2; p[2][3] = b / 2; p[3][2] = -1; GX_LoadProjectionMtx(p, GX_PERSPECTIVE); }
+    GX_LoadPosMtxImm(e, GX_PNMTX0);
+    for (int k = 0; k < (s_pick2 ? 2 : 1); k++) { memset(tm[k], 0, sizeof tm[k]); tm[k][0][0] = r->tk[k * 2]; tm[k][1][1] = r->tk[k * 2 + 1]; tm[k][0][3] = r->to[k * 2] + sl[k * 2]; tm[k][1][3] = r->to[k * 2 + 1] + sl[k * 2 + 1]; GX_LoadTexMtxImm(tm[k], k ? GX_TEXMTX1 : GX_TEXMTX0, GX_MTX2x4); GX_SetTexCoordGen(k ? GX_TEXCOORD1 : GX_TEXCOORD0, GX_TG_MTX2x4, k ? GX_TG_TEX1 : GX_TG_TEX0, k ? GX_TEXMTX1 : GX_TEXMTX0); }
+    GX_SetVtxAttrFmt(GX_VTXFMT6, GX_VA_POS, GX_POS_XYZ, GX_S16, 0); GX_SetVtxAttrFmt(GX_VTXFMT6, GX_VA_TEX0, GX_TEX_ST, GX_S16, 0); if (s_pick2) GX_SetVtxAttrFmt(GX_VTXFMT6, GX_VA_TEX1, GX_TEX_ST, GX_S16, 0);
+    bool cw = L.poly >> 2 & 1, cf = L.poly & 1, cb = L.poly & 2; GX_SetCullMode(cf && cb ? GX_CULL_ALL : !cf && !cb ? GX_CULL_NONE : cf == cw ? GX_CULL_FRONT : GX_CULL_BACK);
+    u8 in = r->nv > 256 ? GX_INDEX16 : GX_INDEX8; GX_SetVtxDesc(GX_VA_POS, in); GX_SetVtxDesc(GX_VA_CLR0, in); GX_SetVtxDesc(GX_VA_CLR1, in); GX_SetVtxDesc(GX_VA_TEX0, in); if (s_pick2) GX_SetVtxDesc(GX_VA_TEX1, in);
+    GX_SetArray(GX_VA_CLR0, r->v, r->st); GX_SetArray(GX_VA_CLR1, r->v + 4, r->st); GX_SetArray(GX_VA_POS, r->v + 8, r->st); GX_SetArray(GX_VA_TEX0, r->v + 14, r->st); if (s_pick2) GX_SetArray(GX_VA_TEX1, r->v + 18, r->st);
+    GX_CallDispList(r->dl, r->dln); s_rst[0]++; s_rst[5] += mode == 4 ? count / 3 : count - 2; s_gtris += mode == 4 ? count / 3 : count - 2; return true;
+}
+// Text with its shadow: the picture's own alpha, moved a little and in one colour, and the picture on top.
+static bool shadow_is(void) { static const u32 *p; static u32 sum; static bool is; if (p != L.ps.prog || sum != s_psh->sum) { p = L.ps.prog; sum = s_psh->sum; is = L.ps.size >= 512 && cmix(7, p, 512) == 0x58c7ee9c; } return is && L.tex[1][0].img == L.tex[1][1].img; }
+static void shadow_draw(Big *sb, const PVtx *c) {
+    const V (*K)[4] = L.ur[1]; float x[4], y[4], u[4], v[4]; for (int i = 0; i < 3; i++) { x[i] = c[i].p[0] * s_vsx + s_vox; y[i] = c[i].p[1] * s_vsy + s_voy; u[i] = c[i].par[0][0]; v[i] = c[i].par[0][1]; }
+    #define E2(a, b) ((x[a] - x[b]) * (x[a] - x[b]) + (y[a] - y[b]) * (y[a] - y[b]))
+    float ab = E2(0, 1), bc = E2(1, 2), ca = E2(2, 0); int o = bc > ab && bc > ca ? 0 : ab > bc && ab > ca ? 2 : 1;          // the corner across from the longest edge goes in the middle
+    if (o != 1) { float *q[4] = { x, y, u, v }; for (int i = 0; i < 4; i++) { float h = q[i][o]; q[i][o] = q[i][1]; q[i][1] = h; } }
+    x[3] = x[0] + x[2] - x[1]; y[3] = y[0] + y[2] - y[1]; u[3] = u[0] + u[2] - u[1]; v[3] = v[0] + v[2] - v[1];
+    gx_quad(0, 0, 0, 0, 0, true); big_tex(sb, GX_CLAMP); GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE); GX_SetScissor(s_x0, s_y0, s_x1 - s_x0, s_y1 - s_y0); GX_SetAlphaUpdate(s_pf); float s = K[8][2].f; GXColor k = { clamp255(K[6][0].f * s), clamp255(K[6][1].f * s), clamp255(K[6][2].f * s), clamp255(K[6][3].f * s) };
+    GX_SetTevKColor(GX_KCOLOR0, k); GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K0); GX_SetTevKAlphaSel(GX_TEVSTAGE0, GX_TEV_KASEL_K0_A); GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_KONST, GX_CC_TEXA, GX_CC_ZERO); GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_KONST, GX_CA_TEXA, GX_CA_ZERO);
+    for (int pass = 0; pass < 2; pass++) {
+        GX_Begin(GX_QUADS, GX_VTXFMT5, 4); for (int i = 0; i < 4; i++) { GX_Position2f32(x[i], y[i]); GX_Color1u32(~0u); GX_TexCoord2f32(u[i] + (pass ? 0 : K[8][0].f), v[i] + (pass ? 0 : K[8][1].f)); } GX_End();
+        if (!pass) { GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE); GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_COPY); }
+    }
+    s_gdraws++; s_gtris += 4;
+}
 #define VX(i) ((PVtx *)vertex(ix ? index_at(ix, type, i) + base : (i) + base, in))
+#include "latte_chunk.inc"
 static void gx_draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32 inst) {
+    if (chunk_draw(mode, count, ix, base, inst)) return; chunk_end();
     TRACE("GXD n%u cb %p %ux%u f%02x db %p ps %p mask %x dc %x cc %x bl %x at %x vp %.0f %.0f %.0f %.0f sc %u %u %u %u ver %u own %p same %p\n", (unsigned)count, L.cb[0].img, L.cb[0].w, L.cb[0].h, L.cb[0].fmt, L.depthc & 6 ? L.db.img : NULL, L.ps.prog, (unsigned)L.mask & 15, (unsigned)L.depthc, (unsigned)L.colorc, (unsigned)L.blend[0], (unsigned)L.atest, L.vp[0], L.vp[1], L.vp[2], L.vp[3], (unsigned)L.sc[0], (unsigned)L.sc[1], (unsigned)L.sc[2], (unsigned)L.sc[3], (unsigned)s_gver, s_own ? s_own->key : NULL, s_same ? s_same->key : NULL);
+#ifdef PSDUMP
+    { static const void *seen[60]; static int n; int k = 0; while (k < n && seen[k] != L.ps.prog) k++; if (k == n && n < 60) { seen[n++] = L.ps.prog; for (u32 i = 0; i < L.ps.size / 4 && i < 600; i += 8) { const u32 *w = L.ps.prog + i; SYS_Report("PSD %p %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", L.ps.prog, (unsigned)i, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7]); } } }
+#endif
+#ifdef VSDUMP
+    static const void *seen[40]; static int n; int k = 0; while (k < n && seen[k] != L.vs.prog) k++; if (k == n && n < 40 && count > 36) { SYS_Report("VSNEW ps %p n %u\n", L.ps.prog, (unsigned)count); SYS_Report("  mode %u type %u base %u ix %p inst %u vs %p size %u nsem %u outn %u fs %p nat %u\n", (unsigned)mode, (unsigned)type, (unsigned)base, ix, (unsigned)inst, L.vs.prog, (unsigned)L.vs.size, (unsigned)L.vs.nsem, (unsigned)L.vs.outn, L.fs, (unsigned)s_nat);
+        for (u32 i = 0; i < s_nat; i++) SYS_Report("   at%u gpr %u loc %u buf %u off %u fmt %x kind %u p %p stride %u size %u: %08x %08x %08x\n", (unsigned)i, s_at[i].gpr, (unsigned)s_at[i].a->location, (unsigned)s_at[i].a->buffer, (unsigned)s_at[i].a->offset, (unsigned)s_at[i].a->format, s_at[i].kind, s_at[i].p, (unsigned)s_at[i].stride, (unsigned)s_at[i].size, s_at[i].p ? (unsigned)((u32 *)s_at[i].p)[0] : 0, s_at[i].p ? (unsigned)((u32 *)s_at[i].p)[1] : 0, s_at[i].p ? (unsigned)((u32 *)s_at[i].p)[2] : 0); 
+        { seen[n++] = L.vs.prog; for (u32 i = 0; i < L.vs.size / 4 && i < 200; i += 8) { const u32 *w = L.vs.prog + i; SYS_Report("   VS %p %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", L.vs.prog, (unsigned)i, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7]); } } }
+#endif
+    // What turned out to be off the screen, or facing away, is not looked at again for two pictures. The
+    // place among all draws is part of who it is: if anything comes or goes before it, it is looked at.
+    static struct { u32 key; u8 rest; } s_zz[1024], *zz; zz = &s_zz[s_ndraw & 1023]; { u32 h = ((((u32)ix * 31 + base) * 31 + count) * 31 + (u32)L.ps.prog) * 31 + (u32)L.vs.prog + s_ndraw; if (zz->key != h) { zz->key = h; zz->rest = 0; } if (zz->rest) { zz->rest--; return; } }
     if (L.cb[0].fmt == 1) return;                                // brightness for FXAA: not needed
     bool depth = L.db.img && L.depthc & 6, color = (L.colorc >> 4 & 7) != 1 && (L.mask & 15) && (L.ps.cbmask & 15); if (!count || (!color && !depth)) return;
     for (int i = 0; i < 18; i++) if (big_find(L.tex[1][i].img)) { for (int c = 0; c < s_psh->ncf; c++) if (s_psh->cf[c].type == C_TEX) for (u32 k = 0; k < s_psh->cf[c].n; k++) if (s_psh->cf[c].t[k].unit == i) used(L.tex[1][i].img, L.tex[1][i].w, true); }
@@ -444,8 +703,9 @@ static void gx_draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32
     Big *sb = s_pick ? big_find(L.tex[1][s_pick->unit].img) : NULL; if (sb) s_pick2 = NULL;
     if (sb && count <= 6 && !bl && !depth && (sb == s_own || sb == s_same)) {
         float a[4], b[4], lx = 9, hx = -9, e = 0; for (int i = 0; i < 3; i++) { corner(cv[i], k_white, b); float u = s_pu, v = s_pv_; corner(cv[i], k_black, a); lx = fminf(lx, c3[i].p[0]); hx = fmaxf(hx, c3[i].p[0]); e += fabsf(u * 640 - c3[i].s.x) + fabsf(v * 480 - c3[i].s.y); for (int k = 0; k < 3; k++) e += 9 * (fabsf(b[k] - 1) + fabsf(a[k])); }
-        if (e < 6 && lx <= -.99f && hx >= .99f) { Big *d = big_get(&L.cb[0]); TRACE("  copy %p -> %p\n", sb->key, d->key); if (d == sb) return; if (d == s_own || d == s_same) { if (d == s_own) s_own = sb; s_same = NULL; } if (s_same && s_same != d) big_keep(s_same == sb ? s_own : s_same, false); s_own = sb; s_same = d; big_new(d); s_gdraws++; return; }
+        if (e < 6 && lx <= -.99f && hx >= .99f) { Big *d = big_get(&L.cb[0]); TRACE("  copy %p -> %p\n", sb->key, d->key); if (d == sb) return; if (d == s_own || d == s_same) { if (d == s_own) s_own = sb; s_same = NULL; } if (s_same && s_same != d) big_keep(s_same == sb ? s_own : s_same, false); s_own = sb; s_same = d; big_new(d); d->layer = sb->layer; d->empty = sb->empty; s_gdraws++; return; }
     }
+    if (sb) { const Big *d = big_find(L.cb[0].img); if (bl || (d && d->layer)) big_want(sb->key); }
     if (sb && bl && sb->empty) return;                            // a see-through layer with nothing on it
     GTex *gt = NULL; if (sb) { if (sb != s_own && sb != s_same && !big_fill(sb)) { sb->skip = false; return; } if (!big_keep(sb, true)) return; } else if (s_pick && !(gt = gt_get(s_pick->unit, gt_key(s_pick, s_pick2 ? s_psh->p.sel : s_psh->p.one, 0)))) s_pick = NULL; s_gtx = gt; if (!s_pick) s_pick2 = NULL;
     GTex *gt2 = NULL; if (s_pick2 && !(gt2 = gt_get(s_pick2->unit, gt_key(s_pick2, s_psh->p.sel2, 0)))) s_pick2 = NULL;
@@ -453,12 +713,13 @@ static void gx_draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32
     if (!s_gorth && count > 6 && audit(c3, bl)) goto again;
     for (int i = 0; i < 18; i++) if (big_find(L.tex[1][i].img) && s_tx[1][i].ok) s_tx[1][i].ok = false;
     TRACE("  pick %d of tex %p sb %p saved %d\n", s_pick ? s_pick->unit : -1, s_pick ? L.tex[1][s_pick->unit].img : NULL, sb ? sb->key : NULL, sb ? sb->saved : -1);
-    big_bind(&L.cb[0]); if (sb && !sb->saved) return; if (depth) big_depth(L.db.img);
+    if (color && !ns && !bl && count <= 6 && s_gorth) { float a[4]; corner(cv[0], k_black, a); Big *d = big_get(&L.cb[0]); if (a[3] < .01f && a[0] + a[1] + a[2] < .01f) d->layer = true; else if (a[3] > .99f && fabsf(c3[0].p[0]) + fabsf(c3[1].p[0]) + fabsf(c3[2].p[0]) >= 2.99f) d->layer = false; }     // a clear made by drawing
+    big_bind(&L.cb[0]); if (sb && !sb->saved) return; if (sb && sb->sa && mode == 17 && count == 3 && color && !bl && !depth && shadow_is()) { shadow_draw(sb, c3); return; } if (depth) big_depth(L.db.img);
     Mtx44 p; Mtx m; memset(p, 0, sizeof p); p[0][0] = p[1][1] = 1; if (s_gorth || s_gdiv) { p[2][2] = .5f; p[2][3] = -.5f; p[3][3] = 1; GX_LoadProjectionMtx(p, GX_ORTHOGRAPHIC); } else { p[2][2] = (1 - s_ga) / 2; p[2][3] = s_gb / 2; p[3][2] = -1; GX_LoadProjectionMtx(p, GX_PERSPECTIVE); }
     guMtxIdentity(m); GX_LoadPosMtxImm(m, GX_PNMTX0); GX_SetCurrentMtx(GX_PNMTX0); GX_SetViewport(s_vox - s_vsx, s_voy + s_vsy, s_vsx * 2, -s_vsy * 2, L.vp[4], L.vp[5]); GX_SetScissor(s_x0, s_y0, s_x1 - s_x0, s_y1 - s_y0); GX_SetCullMode(GX_CULL_NONE);
-    bool test = depth && L.depthc & 2, wr = depth && L.depthc & 4; if (wr && color && count > 6) s_solid++; GX_SetZMode(test || wr, test ? k_cmp[L.depthc >> 4 & 7] : GX_ALWAYS, wr); GX_SetColorUpdate(color); GX_SetAlphaUpdate(GX_FALSE);
+    bool test = depth && L.depthc & 2, wr = depth && L.depthc & 4; if (wr && color && count > 6) { s_solid++; s_deep += !s_gorth; } GX_SetZMode(test || wr, test ? k_cmp[L.depthc >> 4 & 7] : GX_ALWAYS, wr); GX_SetColorUpdate(color); GX_SetAlphaUpdate(s_pf && color);
     u32 b0 = L.blend[0], cs = b0 & 31, cd = b0 >> 8 & 31; if (bl) { if (cs == 19 || cs == 20 || cd == 19 || cd == 20) { s_gfa = true; s_gconst = L.bcol[3]; } if ((b0 >> 5 & 7) == 4) GX_SetBlendMode(GX_BM_SUBTRACT, GX_BL_ONE, GX_BL_ONE, GX_LO_COPY); else GX_SetBlendMode(GX_BM_BLEND, k_fac(cs, true), k_fac(cd, false), GX_LO_COPY); } else GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_COPY);
-    if (sb && bl && sb->layer) GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCCLR, GX_LO_COPY);       // black stands for see-through
+    if (sb && bl && sb->layer && !sb->sa) GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCCLR, GX_LO_COPY);       // black stands for see-through
     bool at = L.atest & 8; if (s_gcut) GX_SetAlphaCompare(GX_GEQUAL, 128, GX_AOP_AND, GX_ALWAYS, 0); else if (at) GX_SetAlphaCompare(k_cmp[L.atest & 7], clamp255(L.aref), GX_AOP_AND, GX_ALWAYS, 0); else GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0); GX_SetZCompLoc(!(s_gcut || at));
     GX_SetNumChans(2); GX_SetNumIndStages(0); GX_SetNumTevStages(2); GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE); GX_SetChanCtrl(GX_COLOR1A1, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
     GX_SetNumTexGens(1); GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY); GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, s_pick ? GX_TEXMAP0 : GX_TEXMAP_NULL, GX_COLOR0A0); GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLOR1A1);
@@ -473,9 +734,14 @@ static void gx_draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32
         SYS_Report("PICK %p n%u of %d reads: unit %d %ux%u f%02x map %08x -> gx %ux%u f%x mips %d; cut %d pure %d bent %d flat %d a %.3f b %.3f; white %.2f %.2f %.2f %.2f black %.2f %.2f %.2f %.2f\n", L.ps.prog, (unsigned)count, ns, s_pick ? s_pick->unit : -1, f ? f->w : 0, f ? f->h : 0, f ? f->fmt : 0, f ? (unsigned)f->map : 0, gt ? gt->gw : 0, gt ? gt->gh : 0, gt ? gt->fmt : 0, gt ? gt->mips : 0, s_gcut, s_psh->p.pure, s_psh->p.bent, s_gorth, s_ga, s_gb, b[0], b[1], b[2], b[3], a[0], a[1], a[2], a[3]); } }
 #endif
     cc_draw(ix, base, count); fifo_wait(); s_gdraws++; memset(s_vi, 255, sizeof s_vi);
+    u32 tr0 = s_gtris; if (rep_draw(mode, count, type, ix, base, inst, w0, z0, w1, z1)) { s_lin.on = false; if (s_gtris == tr0 && !s_gorth) zz->rest = s_slow ? 1 : 2; return; } s_lin.on = false; memset(s_vi, 255, sizeof s_vi);
     GX_Begin(GX_TRIANGLES, GX_VTXFMT6, 3); for (int i = s_pick2 ? 27 : 21; i--; ) wgPipe->U32 = 0; GX_End();       // sends the state; no area
-    u32 tr0 = s_gtris; (void)tr0; lin_start(count, type, ix, base, inst, true);
+    lin_start(count, type, ix, base, inst, true);
     s_tri = gtri; TIMED(3, primitives(mode, count, type, ix, base, inst)); s_tri = tri; s_lin.on = false;
+#ifdef FTRACE
+    probe("draw", L.cb[0].img);
+#endif
+    if (s_gtris == tr0 && !s_gorth) zz->rest = s_slow ? 1 : 2;
 #ifdef PROF
     if (s_pick2 && s_psh->p.sel2) { static u32 told; static const void *seen[40]; u32 q = 0; while (q < told && seen[q] != gt2->img) q++; if (q == told && told < 40) { seen[told++] = gt2->img;
         PVtx w = c3[0]; w.lit = false; light_(&w); Tx *x = &s_tx[1][s_pick2->unit]; if (!x->ok) tx_bind(1, s_pick2->unit); const Lv *l = &x->l[0]; float fu = w.u2 - floorf(w.u2), fv = w.v2 - floorf(w.v2), f[6]; fetch(x, l, fu * l->w, fv * l->h, 0, f); f[4] = 0; f[5] = 1;
@@ -489,6 +755,11 @@ static void gx_draw(u32 mode, u32 count, u32 type, const void *ix, u32 base, u32
 }
 static void gx_stat(void) {
 #ifdef PROF
+    if (s_gdraws) { char b[400]; int k = 0; b[0] = 0; for (int i = 0; i < 32; i++) if (s_no[i][0]) k += snprintf(b + k, sizeof b - k, " %d:%u/%u", i, (unsigned)s_no[i][0], (unsigned)s_no[i][1]); SYS_Report("NOT KEPT why:draws/corners%s; room %u KB\n", b, s_rheap ? (unsigned)xheap_used(s_rheap, &(unsigned){ 0 }) >> 10 : 0); memset(s_no, 0, sizeof s_no); }
     if (s_gdraws) SYS_Report("VTIME fetch %u shader %u light %u ms, gtri draws %u ms; %u vertices; triangles %u: outside %u, backs %u, tiny %u; early %u\n", (unsigned)PPCTicksToMs(s_vt[0]), (unsigned)PPCTicksToMs(s_vt[1]), (unsigned)PPCTicksToMs(s_vt[2]), (unsigned)PPCTicksToMs(s_vt[3]), (unsigned)s_nvs, (unsigned)s_vn[0], (unsigned)s_vn[1], (unsigned)s_vn[2], (unsigned)s_vn[3], (unsigned)s_nout); s_nout = 0; memset(s_vt, 0, sizeof s_vt); memset(s_vn, 0, sizeof s_vn);
 #endif
-    u32 n = 0, b = 0, sv = 0; for (int i = 0; i < NGT; i++) if (s_gt[i].gx) n++, b += s_gt[i].size; for (int i = 0; i < 6; i++) sv += s_big[i].save != NULL; if (s_gdraws) LOG("  GX: %u draws, %u triangles, %u off depth, %u formulas, textures %u ms, read back %u ms, waited for the GPU %u ms, %u corners; holds %u textures %u KB, %u copies; colours %u same %u kept %u new", (unsigned)s_gdraws, (unsigned)s_gtris, (unsigned)s_gbad, (unsigned)s_gfit, (unsigned)PPCTicksToMs(s_gtex), (unsigned)PPCTicksToMs(s_gpull), (unsigned)PPCTicksToMs(s_gwait), (unsigned)s_nvs, (unsigned)n, (unsigned)b >> 10, (unsigned)sv, (unsigned)s_csame, (unsigned)s_chit, (unsigned)s_cmiss); s_csame = s_chit = s_cmiss = 0; s_gdraws = s_gtris = s_gbad = s_gfit = 0; s_gtex = s_gpull = s_gwait = 0; s_nvs = 0; }
+#ifdef PROF
+    for (int i = 0; i < 32; i++) if (s_cno[i]) { SYS_Report("CHUNK no %d: %u\n", i, (unsigned)s_cno[i]); s_cno[i] = 0; }
+#endif
+    if (s_ckn) LOG("  terrain: %u corners in %u pages", (unsigned)s_ckn, (unsigned)s_ckp); s_ckn = s_ckp = 0;
+    u32 n = 0, b = 0, sv = 0; for (int i = 0; i < NGT; i++) if (s_gt[i].gx) n++, b += s_gt[i].size; for (int i = 0; i < 6; i++) sv += s_big[i].save != NULL; if (s_gdraws) LOG("  GX: %u draws, %u triangles, %u off depth, %u formulas, textures %u ms, read back %u ms, waited for the GPU %u ms, %u corners; holds %u textures %u KB, %u copies; colours %u same %u kept %u new; kept: %u drawn %u unseen %u made %u corners %u no room %u triangles", (unsigned)s_gdraws, (unsigned)s_gtris, (unsigned)s_gbad, (unsigned)s_gfit, (unsigned)PPCTicksToMs(s_gtex), (unsigned)PPCTicksToMs(s_gpull), (unsigned)PPCTicksToMs(s_gwait), (unsigned)s_nvs, (unsigned)n, (unsigned)b >> 10, (unsigned)sv, (unsigned)s_csame, (unsigned)s_chit, (unsigned)s_cmiss, (unsigned)s_rst[0], (unsigned)s_rst[1], (unsigned)s_rst[2], (unsigned)s_rst[3], (unsigned)s_rst[4], (unsigned)s_rst[5]); memset(s_rst, 0, sizeof s_rst); s_csame = s_chit = s_cmiss = 0; s_gdraws = s_gtris = s_gbad = s_gfit = 0; s_gtex = s_gpull = s_gwait = 0; s_nvs = 0; }

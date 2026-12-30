@@ -6,7 +6,7 @@
 #define VM_IS(p) ((u32)(p) >> 30 == 1)
 typedef struct { u32 lba, count; } VmExtent;
 typedef struct {
-    u32 faults, soft, zero, pool_in, disk_in, evict, clean, packed, raw, uniform, blk_out, blk_in, compact, one_in, direct, discard, ahead, tables;     // one_in: read alone; direct: evictions a fault had to wait for
+    u32 faults, soft, zero, pool_in, disk_in, evict, clean, packed, raw, uniform, blk_out, blk_in, compact, one_in, direct, discard, ahead, tables, early, code, in_kb;     // one_in: read alone; direct: evictions a fault had to wait for
     u64 in_bytes, out_bytes, pack_ticks, unpack_ticks, disk_ticks, wait_ticks;
 } VmStats;
 extern VmStats g_vm;
@@ -26,4 +26,7 @@ static inline const void *vm_linear(const void *p) {        // MEM2 address the 
     u32 a = (u32)p; return a - VM_FAST >= VM_BASE - VM_FAST ? p : (const void *)(a < 0x3E000000 ? a - 0x3D000000 + 0x92000000 : a - 0x3E000000 + 0x90000000);
 }
 void vm_discard(void *d, u32 len);                 // contents are about to be overwritten
+extern u8 *g_vm_fr1; extern u32 g_vm_fr1size;     // optional piece of MEM1 for more page frames
+void vm_code(void *p, u32 len);                    // instructions lie here: written, not run yet
+bool vm_gpu(const void *p, u32 len, u32 *at); void vm_gpu_done(void);      // real addresses for the GPU, one per page of 4 KB
 void vm_pin(void *p, u32 len);                     // keep resident (thread stacks)

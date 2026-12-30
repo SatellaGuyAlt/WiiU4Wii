@@ -12,3 +12,7 @@ are shared files, and ironic's reset line starts and stops Dolphin's CPU.
 ironic gained a full ARMv5TE interpreter, SD and USB 2.0 (EHCI mass storage)
 device models with fault injection, and a fix for MEM1 above 8 MB, which was
 aliased onto the first 8 MB.
+
+Disks have a speed, on the Wii's own clock: `WII_USB="MB/s,microseconds per command"`, `WII_SD` the same.
+`WII_USB=40,230 WII_SD=10,500` is a USB SSD that reads 35 MB/s in 64 KB pieces. With `WII_DIRECT=1` Dolphin
+reads and writes the disk images itself, which saves the time ironic's interpreter takes; the speed stays the same.

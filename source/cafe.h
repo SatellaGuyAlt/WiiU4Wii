@@ -42,10 +42,11 @@ void *hle_find(const char *name);
 
 // --- memory ------------------------------------------------------------
 typedef struct { void *base; u32 size; } Region;
-extern Region g_mem1, g_fg, g_mem2, g_tex, g_spare, g_gpu;   // spare: MEM1 the texture cache does not need
+extern Region g_text; extern Region g_mem1, g_fg, g_mem2, g_tex, g_spare, g_gpu;   // spare: MEM1 the texture cache does not need
 extern bool g_spare_paged;                    // spare is the paged window
 void  heaps_init(void);
 void *xheap_create(void *base, u32 size);
+unsigned xheap_used(void *heap, unsigned *total);
 void *xheap_alloc(void *heap, u32 size, s32 align);
 void  xheap_free(void *heap, void *p);
 u32   xheap_largest(void *heap, u32 align);
@@ -63,7 +64,7 @@ void title_close(Title *t);
 extern Title g_title;
 typedef struct { u32 entry, preinit, stack; } Module;
 bool rpx_load(Title *t, Module *m);
-u32  rpx_image_size(Title *t);
+u32  rpx_image_size(Title *t, u32 *text);
 
 // --- threads -----------------------------------------------------------
 void sched_init(void);
@@ -78,7 +79,7 @@ extern GXRModeObj *g_rmode;
 extern bool g_show_drc, g_quit, g_in_menu, g_prog;     // g_prog: 480p, not 480i
 extern u32 g_frames;                          // frames the title has finished
 void video_init(void);
-void video_present(bool vsync);
+void video_present(bool vsync); void video_copy(void); void video_flip(bool vsync);
 void gfx_begin2d(float w, float h);
 void gfx_quad(float x, float y, float w, float h, u32 rgba);
 void gfx_text(float x, float y, float cw, float ch, u32 rgba, const char *s);

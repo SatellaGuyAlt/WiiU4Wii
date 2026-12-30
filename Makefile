@@ -11,6 +11,7 @@ endif
 ifdef CORES
 CFLAGS += -DCORES
 endif
+CFLAGS += $(DEF)                        # e.g. DEF=-DPOOL=1048576, to try something
 ifdef PROF
 CFLAGS += -DPROF
 endif

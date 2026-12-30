@@ -81,6 +81,7 @@ static BOOL AXIsInit_(void) { return s_run; }
 static uint32_t AXGetInputSamplesPerFrame_(void) { return FRAME; }
 static uint32_t AXGetInputSamplesPerSec_(void) { return 48000; }
 static AXResult AXRegisterAppFrameCallback_(AXFrameCallback cb) { for (int i = 0; i < 4; i++) if (!s_cb[i]) { s_cb[i] = cb; return 0; } return -1; }
+static void AXRegisterFrameCallback_(AXFrameCallback cb) { static AXFrameCallback o; for (int i = 0; i < 4; i++) if (o && s_cb[i] == o) s_cb[i] = NULL; if ((o = cb)) AXRegisterAppFrameCallback_(cb); }
 static AXResult AXDeregisterAppFrameCallback_(AXFrameCallback cb) { for (int i = 0; i < 4; i++) if (s_cb[i] == cb) s_cb[i] = NULL; return 0; }
 static AXVoice *AXAcquireVoice_(uint32_t prio, AXVoiceCallbackFn cb, void *ctx) {
     for (int i = 0; i < NV; i++) if (!s_v[i].used) {
@@ -113,7 +114,7 @@ static AXResult AXSetVoiceDeviceMix_(AXVoice *v, AXDeviceType t, uint32_t id, AX
 }
 #define U(n) { #n, (void *)n##_ }
 const HleSym sym_ax[] = {
-    U(AXInit), U(AXInitWithParams), U(AXQuit), U(AXIsInit), U(AXGetInputSamplesPerFrame), U(AXGetInputSamplesPerSec), U(AXRegisterAppFrameCallback),
+    U(AXInit), U(AXInitWithParams), U(AXQuit), U(AXIsInit), U(AXGetInputSamplesPerFrame), U(AXGetInputSamplesPerSec), U(AXRegisterAppFrameCallback), U(AXRegisterFrameCallback),
     U(AXDeregisterAppFrameCallback), U(AXAcquireVoice), U(AXFreeVoice), U(AXVoiceBegin), U(AXVoiceEnd), U(AXGetVoiceLoopCount), U(AXGetVoiceOffsets),
     U(AXSetVoiceOffsets), U(AXSetVoiceCurrentOffset), U(AXSetVoiceEndOffset), U(AXSetVoiceLoopOffset), U(AXSetVoiceLoop), U(AXSetVoiceState),
     U(AXIsVoiceRunning), U(AXSetVoiceType), U(AXSetVoiceSrcType), U(AXSetVoiceSrcRatio), U(AXSetVoiceVe), U(AXSetVoiceDeviceMix), { NULL, NULL }

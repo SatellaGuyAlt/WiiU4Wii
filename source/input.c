@@ -38,7 +38,7 @@ void input_read(Pad *p) {
     M(g, PAD_BUTTON_START, PLUS); M(g, PAD_TRIGGER_L, ZL); M(g, PAD_TRIGGER_R, ZR);
     p->lx = clampf(PAD_StickX(0) / 80.0f); p->ly = clampf(PAD_StickY(0) / 80.0f);
     p->rx = clampf(PAD_SubStickX(0) / 70.0f); p->ry = clampf(PAD_SubStickY(0) / 70.0f);
-    u32 sys = g & PAD_TRIGGER_Z ? 1 : 0;
+    u32 sys = g & PAD_TRIGGER_Z ? 1 : 0; if (sys && g & (PAD_TRIGGER_L | PAD_TRIGGER_R)) { p->hold &= ~(VPAD_BUTTON_ZL | VPAD_BUTTON_ZR); M(g, PAD_TRIGGER_L, L); M(g, PAD_TRIGGER_R, R); sys = 0; }      // with Z held: the upper pair
 
 #ifndef ARMBOOT
     WPAD_ScanPads();

@@ -2,7 +2,20 @@
 # vm_fault() on the faulting thread, with interrupts as they were, so that it
 # may sleep on disk I/O; everything else goes to the crash handler.
     .text
-    .globl vm_dsi
+    .globl vm_dsi, vm_isi
+    .balign 32
+vm_isi:                         # code is paged too: the same, with the address of the instruction
+    lis     12, __ppc_excpt_buf@ha
+    lwz     11, __ppc_excpt_buf@l(12)
+    srwi    12, 11, 30
+    cmpwi   12, 1
+    bne     1f
+    mtspr   19, 11
+    lis     12, 0x4000          # "not in the page table"
+    mtspr   18, 12
+    b       vm_dsi
+1:  li      11, 4
+    b       default
     .balign 32
 vm_dsi:                         # r11/r12/CR are saved, translation is on
     mfspr   11, 19              # DAR
@@ -20,6 +33,7 @@ vm_dsi:                         # r11/r12/CR are saved, translation is on
     addi    7, 7, __ppc_excpt_buf@l
     lwz     8, 0(7)             # PC
     lwz     9, 4(7)             # MSR
+    clrlwi  9, 9, 16            # without the reasons an instruction fault leaves there
     lwz     10, 8(7)            # CR
     stw     8, 136(1)
     stw     9, 140(1)
@@ -77,8 +91,9 @@ vm_dsi:                         # r11/r12/CR are saved, translation is on
     addi    1, 1, 240
     rfi
 other:
+    li      11, 3
+default:
     lis     12, __ppc_excpt_buf@ha
     lwz     12, __ppc_excpt_buf@l+4(12)
     andi.   12, 12, 2           # what the default handler expects in CR0
-    li      11, 3
     b       PPCExcptDefaultHandler

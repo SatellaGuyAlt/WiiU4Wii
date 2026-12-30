@@ -71,13 +71,15 @@ static s32 add(volatile s32 *p, s32 v) { PPCIrqState s = PPCIrqLockByMsr(); s32 
 
 // ---- dynload ---------------------------------------------------------------
 // Libraries that exist only as names; exports resolve through the HLE table.
-static const char *const s_libs[] = { "coreinit", "gx2", "vpad", "padscore", "proc_ui", "sndcore2", "sysapp", "nsysnet", "nn_act", "avm", "dmae" };
+static u32 worksize(void) { return 0x10000; }
+static const char *const s_libs[] = { "coreinit", "gx2", "vpad", "padscore", "proc_ui", "sndcore2", "sysapp", "nsysnet", "nn_act", "avm", "dmae", "erreula", "swkbd" };
 static OSDynLoad_Error OSDynLoad_Acquire_(const char *n, OSDynLoad_Module *m) {
     for (u32 i = 0; i < sizeof s_libs / sizeof *s_libs; i++) { u32 l = strlen(s_libs[i]); if (!strncmp(n, s_libs[i], l) && (!n[l] || n[l] == '.')) { *m = (OSDynLoad_Module)(i + 1); return 0; } }
     LOG("OSDynLoad_Acquire(%s): not available", n); *m = NULL; return (OSDynLoad_Error)0xfffffffa;
 }
 static OSDynLoad_Error OSDynLoad_FindExport_(OSDynLoad_Module m, OSDynLoad_ExportType t, const char *n, void **o) {
     *o = hle_find(n); if (*o) return 0;
+    if ((u32)m > sizeof s_libs / sizeof *s_libs - 2) { *o = strstr(n, "GetWorkMemorySize") ? (void *)worksize : strstr(n, "Create") ? (void *)yes : (void *)zero; return 0; }     // system dialogs: they exist, and never show
     LOG("OSDynLoad_FindExport(%s): missing", n); return (OSDynLoad_Error)0xbad10001;
 }
 static void *s_dla, *s_dlf;
@@ -138,10 +140,15 @@ static u32 hle_htonl(u32 v) { return v; }
 static u16 hle_htons(u16 v) { return v; }
 
 // ---- what commercial titles add ---------------------------------------------
-static u32 s_iob[128][4], s_fopenmax = 100, s_nullp[4]; static KMutex s_ghs; static int s_errno;
-static void ghs_lock(void) { KMutexLock(&s_ghs); }
-static void ghs_unlock(void) { KMutexUnlock(&s_ghs); }
+static u32 s_iob[128][4], s_fopenmax = 100, s_nullp[8]; static KMutex s_ghs; static int s_errno;
+static KThread *s_ghsown; static u32 s_ghsn;                 // one thread may take it several times
+static void ghs_lock(void) { if (s_ghsown != KThreadGetSelf()) { KMutexLock(&s_ghs); s_ghsown = KThreadGetSelf(); } s_ghsn++; }
+static void ghs_unlock(void) { if (s_ghsown == KThreadGetSelf() && !--s_ghsn) { s_ghsown = NULL; KMutexUnlock(&s_ghs); } }
 static void ghs_errno(int e) { s_errno = e; }
+static int *ghs_errnop(void) { return &s_errno; }
+static bool cas64(volatile u64 *p, u64 c, u64 v, u64 *old) { PPCIrqState s = PPCIrqLockByMsr(); u64 o = *p; if (o == c) *p = v; PPCIrqUnlockByMsr(s); if (old) *old = o; return o == c; }
+static s64 add64(volatile s64 *p, s64 v) { PPCIrqState s = PPCIrqLockByMsr(); s64 o = *p; *p = o + v; PPCIrqUnlockByMsr(s); return o; }
+static void OSPanic_(const char *file, u32 line, const char *f, ...) { char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); LOG("OSPanic %s:%u: %s", file, (unsigned)line, b); OSFatal_(b); }
 static void *flock_ptr(void *f) { static u32 l[128]; return &l[((u32)f >> 4) & 127]; }
 static void *ident(void *p) { return p; }
 static void DCZeroRange_(void *p, u32 n) { u32 a = (u32)p & ~31, e = ((u32)p + n + 31) & ~31; g_set((void *)a, 0, e - a); }
@@ -158,14 +165,14 @@ static u32 mplsize(void) { return 0x5a0; }
 #define U(n) { #n, (void *)n##_ }
 #define R(n, f) { #n, (void *)(f) }
 const HleSym sym_misc[] = {
-    { "_iob", s_iob }, { "__gh_FOPEN_MAX", &s_fopenmax }, { "__atexit_cleanup", &s_nullp[0] }, { "__cpp_exception_init_ptr", &s_nullp[1] }, { "__cpp_exception_cleanup_ptr", &s_nullp[2] },
+    { "_iob", s_iob }, { "__stdio_cleanup", &s_nullp[3] }, { "environ", &s_nullp[4] }, { "__gh_FOPEN_MAX", &s_fopenmax }, { "__atexit_cleanup", &s_nullp[0] }, { "__cpp_exception_init_ptr", &s_nullp[1] }, { "__cpp_exception_cleanup_ptr", &s_nullp[2] },
     R(__ghsLock, ghs_lock), R(__ghsUnlock, ghs_unlock), R(__gh_set_errno, ghs_errno), R(__ghs_flock_ptr, flock_ptr), R(__ghs_flock_file, zero), R(__ghs_funlock_file, zero), R(__PPCExit, title_exit),
     R(memcpy, g_move), R(memmove, g_move), R(memset, g_set), U(DCZeroRange), R(DCFlushRangeNoSync, DCFlushRange), R(ENVGetEnvironmentVariable, ENVGet_), U(OSTicksToCalendarTime), U(OSConsoleWrite),
     R(bspGetHardwareVersion, bspver), R(OSIsAddressRangeDCValid, yes), R(OSEnforceInorderIO, OSMemoryBarrier_), R(OSDriver_Register, zero), R(KPADGetMplsWorkSize, mplsize), R(IMIsAPDEnabledBySysSettings, zero),
     R(GetNumOfAccounts__Q2_2nn3actFv, yes), R(GetSlotNo__Q2_2nn3actFv, yes), R(IsSlotOccupied__Q2_2nn3actFUc, yes),
     R(__ct__Q3_2nn4boss10TaskResultFQ2_2nn6Result, ident), R(__ct__Q3_2nn4boss15NbdlTaskSettingFv, ident), R(__ct__Q3_2nn4boss17PlayReportSettingFv, ident), R(__ct__Q3_2nn4boss4TaskFv, ident),
     R(__ct__Q3_2nn4boss5TitleFUiQ3_2nn4boss7TitleID, ident), R(__ct__Q3_2nn4boss7TitleIDFUL, ident), R(__dt__Q3_2nn4boss15NbdlTaskSettingFv, zero), R(__dt__Q3_2nn4boss17PlayReportSettingFv, zero),
-    R(__dt__Q3_2nn4boss4TaskFv, zero), R(__dt__Q3_2nn4boss5TitleFv, zero), R(inflate, inflate), R(inflateEnd, inflateEnd), R(inflateInit2_, inflateInit2_),
+    R(__dt__Q3_2nn4boss4TaskFv, zero), R(__dt__Q3_2nn4boss5TitleFv, zero), R(inflate, inflate), R(inflateEnd, inflateEnd), R(__gh_errno_ptr, ghs_errnop), R(OSCompareAndSwapAtomicEx64, cas64), R(OSAddAtomic64, add64), U(OSPanic),
 
     U(OSGetSystemInfo), U(OSGetSystemTime), U(OSGetTime), R(OSGetTick, OSGetSystemTime_), U(OSReport), U(__os_snprintf), U(OSFatal), R(exit, title_exit), R(_Exit, title_exit),
     R(OSIsDebuggerPresent, no), R(OSIsDebuggerInitialized, no), R(OSSavesDone_ReadyToRelease, zero), U(OSEffectiveToPhysical), U(OSBlockMove), U(OSBlockSet), U(OSMemoryBarrier),
@@ -183,9 +190,9 @@ const HleSym sym_misc[] = {
 };
 static u64 DMAECopyMem_(void *d, const void *s, u32 words, u32 swap) { memcpy(d, s, words * 4); DCFlushRange(d, words * 4); return 1; }
 
-extern const HleSym sym_mem[];
+extern const HleSym sym_mem[], sym_online[];
 void *hle_find(const char *name) {
-    static const HleSym *const all[] = { sym_os, sym_mem, sym_fs, sym_gx2, sym_screen, sym_ax, sym_misc };
+    static const HleSym *const all[] = { sym_os, sym_mem, sym_fs, sym_gx2, sym_screen, sym_ax, sym_misc, sym_online };
     if (g_title.retail) for (const HleSym *s = sym_latte; s->name; s++) if (!strcmp(s->name, name)) return s->addr;
     if (!strcmp(name, "DMAECopyMem")) return (void *)DMAECopyMem_;
     for (u32 i = 0; i < sizeof all / sizeof *all; i++) for (const HleSym *s = all[i]; s->name; s++) if (!strcmp(s->name, name)) return s->addr;

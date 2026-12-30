@@ -433,5 +433,5 @@ const HleSym sym_gx2[] = {
     U(GX2RUnlockBufferEx), U(GX2RSetAttributeBuffer), U(GX2RCreateSurface), U(GX2RCreateSurfaceUserMemory), U(GX2RDestroySurfaceEx), U(GX2RLockSurfaceEx), U(GX2RUnlockSurfaceEx),
     // State that has no visible effect in this model.
     N(GX2SetPointSize), N(GX2SetLineWidth), N(GX2InitColorBufferRegs), N(GX2InitTextureRegs), N(GX2SetTVEnable), N(GX2SetDRCEnable), N(GX2SetTVBuffer), N(GX2SetDRCBuffer),
-    N(GX2SetTVScale), N(GX2SetDRCScale), N(GX2SetCullOnlyControl), N(GX2SetDepthOnlyControl), N(GX2SetContextState), N(GX2SetupContextStateEx), { NULL, NULL }
+    N(GX2SetTVScale), N(GX2SetDRCScale), N(GX2SetCullOnlyControl), N(GX2SetDepthOnlyControl), { NULL, NULL }
 };

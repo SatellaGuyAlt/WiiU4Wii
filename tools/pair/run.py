@@ -25,6 +25,7 @@ os.mkfifo(f'{U}/Pipes/p1')
 open(f'{U}/Config/Dolphin.ini','w').write(f'''[Core]
 GFXBackend = OGL
 CPUThread = True
+SyncGPU = True
 SIDevice0 = 6
 WiiSDCard = False
 MMU = {E('MMU','False')}

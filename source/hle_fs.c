@@ -47,7 +47,7 @@ static PakEntry *pfind(const char *p) {
 static FSError err(void) {
     switch (errno) {
     case ENOENT: return FS_ERROR_NOT_FOUND; case EEXIST: return FS_ERROR_ALREADY_EXISTS; case ENOTDIR: return FS_ERROR_NOT_DIR;
-    case EACCES: case EROFS: return FS_ERROR_PERMISSION_ERROR; case ENOSPC: return FS_ERROR_STORAGE_FULL; default: return FS_ERROR_NOT_FOUND;
+    case EISDIR: return FS_ERROR_NOT_FILE; case EACCES: case EROFS: return FS_ERROR_PERMISSION_ERROR; case ENOSPC: return FS_ERROR_STORAGE_FULL; default: return FS_ERROR_NOT_FOUND;
     }
 }
 static void fill(FSAStat *s, bool dir, u32 size) {
@@ -84,9 +84,8 @@ static FSError FSAOpenFileEx_(FSAClientHandle c, const char *path, const char *m
     } else {
         struct stat st;
         char m[4] = { mode[0], 'b', mode[1] == '+' ? '+' : 0, 0 };
-        if (*mode == 'r' && !stat(p, &st) && S_ISDIR(st.st_mode)) RET(FS_ERROR_NOT_FILE);
         if (!(f->f = fopen(p, m))) RET(err());
-        if (*mode != 'w' && !fstat(fileno(f->f), &st)) f->size = st.st_size;
+        if (*mode != 'w' && !fstat(fileno(f->f), &st)) { if (S_ISDIR(st.st_mode)) { fclose(f->f); RET(FS_ERROR_NOT_FILE); } f->size = st.st_size; }
     }
     f->used = true; *out = i + 1;
     LOG("open %s (%u bytes)", path, (unsigned)f->size);
@@ -207,6 +206,8 @@ static int SAVEOpenFile_(void *c, void *b, u32 slot, const char *p, const char *
 static int SAVEGetStat_(void *c, void *b, u32 slot, const char *p, FSAStat *s, u32 fl) { char o[300]; return FSGetStat_(c, b, savep(slot, p, o), s, fl); }
 static int SAVEOpenDir_(void *c, void *b, u32 slot, const char *p, u32 *h, u32 fl) { char o[300]; return FSOpenDir_(c, b, savep(slot, p, o), h, fl); }
 static int SAVEInitSaveDir_(u32 slot) { char o[300], h[512]; mapp(savep(slot, "", o), h, sizeof h); mkdir("sd:/wiiu/save", 0777); mkdir(h, 0777); return 0; }
+static int SAVERemove_(void *c, void *b, u32 slot, const char *p, u32 fl) { char o[300]; return st(FSARemove_(0, savep(slot, p, o))); }
+static int FSMakeDir_(void *c, void *b, const char *p, u32 fl) { return st(FSAMakeDir_(0, p, 0)); }
 static int nopath(u64 id, const char *p, char *o, u32 n) { snprintf(o, n, "/vol/none/%s", p); return 0; }
 
 #define U(n) { #n, (void *)n##_ }
@@ -214,7 +215,7 @@ static int nopath(u64 id, const char *p, char *o, u32 n) { snprintf(o, n, "/vol/
 const HleSym sym_fs[] = {
     U(FSOpenFile), U(FSCloseFile), U(FSReadFile), U(FSWriteFile), U(FSReadFileWithPos), U(FSSetPosFile), U(FSGetStat), U(FSGetStatFile), U(FSOpenDir), U(FSReadDir), U(FSCloseDir),
     U(FSChangeDir), U(FSGetCwd), U(FSGetVolumeState), U(FSGetLastError), { "FSGetLastErrorCodeForViewer", (void *)FSGetLastError_ }, K(FSInitCmdBlock), K(FSSetStateChangeNotification),
-    U(SAVEOpenFile), U(SAVEGetStat), U(SAVEOpenDir), U(SAVEInitSaveDir), K(SAVEInit), K(SAVEShutdown), K(SAVEFlushQuota), { "SAVEGetSharedDataTitlePath", (void *)nopath }, { "SAVEGetSharedSaveDataPath", (void *)nopath },
+    U(SAVEOpenFile), U(SAVEGetStat), U(SAVEOpenDir), U(SAVERemove), U(FSMakeDir), K(FSFlushQuota), U(SAVEInitSaveDir), K(SAVEInit), K(SAVEShutdown), K(SAVEFlushQuota), { "SAVEGetSharedDataTitlePath", (void *)nopath }, { "SAVEGetSharedSaveDataPath", (void *)nopath },
     U(FSAInit), U(FSAAddClient), U(FSAChangeDir), U(FSAGetStat), U(FSAGetStatFile), U(FSAOpenFileEx), U(FSACloseFile), U(FSAReadFile), U(FSAWriteFile),
     U(FSASetPosFile), U(FSAGetPosFile), U(FSAFlushFile), U(FSATruncateFile), U(FSAMakeDir), U(FSARemove), U(FSARename), U(FSAOpenDir), U(FSAReadDir),
     U(FSARewindDir), U(FSACloseDir), U(FSAGetFreeSpaceSize), U(FSAGetDeviceInfo), U(FSAGetStatusStr),

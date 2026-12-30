@@ -14,7 +14,7 @@ static void more_memory(void) {                        // spare MEM1 is heap, or
     g_vm_sparse = g_title.retail;
     if (g_title.retail) {                                                // everything the title allocates is paged: all of MEM2 goes to what is in use now
         u32 n = vm_init(g_mem2.base, g_mem2.size, 1020 << 20, g_swapdev, g_ext, g_next); if (!n) return;
-        n -= 72 << 20; g_mem1 = (Region){ (void *)(VM_BASE + n), 32 << 20 }; g_fg = (Region){ (void *)(VM_BASE + n + (32 << 20)), 40 << 20 };
+        if (g_text.size) { n -= g_text.size; g_text.base = (void *)(VM_BASE + n); } n -= 72 << 20; g_mem1 = (Region){ (void *)(VM_BASE + n), 32 << 20 }; g_fg = (Region){ (void *)(VM_BASE + n + (32 << 20)), 40 << 20 };
         g_mem2 = (Region){ (void *)VM_BASE, n }; return;
     }
     if (g_opt.swap == SWAP_AUTO) {                     // 48 MB of MEM2 as it is, the rest of it backs the window
@@ -38,10 +38,10 @@ void app_leave(void) {
 #endif
     exit(0);
 }
-extern Region g_image;
+extern Region g_image, g_text;
 static u32 take(u32 *lo, u32 hi, Region *r, u32 size) { *lo = (*lo + 0xfff) & ~0xfff; if (*lo + size > hi) return 0; r->base = (void *)*lo; r->size = size; *lo += size; return 1; }
 
-#define GPU_MEM (4 << 20)                             // textures for the Wii's GPU, when it draws a retail title
+#define GPU_MEM (5 << 20)                             // textures and kept geometry for the GPU, when it draws a retail title
 int main(int argc, char **argv) {
     // Claim guest memory before the C library's heap grows into it. MEM1 keeps
     // the executable image, "MEM1" and the texture cache; all of MEM2 becomes
@@ -56,8 +56,8 @@ int main(int argc, char **argv) {
 #ifdef ARMBOOT
     Mail info; int fw = mail_call(&info, MB_INFO, 0, 0, 0, 0);
     LOG("Starlet firmware %d, SD %u MB, USB %u MB, MEM2 free up to %08x", fw, info.arg[0] >> 11, info.arg[1] >> 11, info.arg[2]);
-    if (info.arg[0] && fatMountSimple("sd", &g_disk_sd)) sd = true;
-    if (info.arg[1] && fatMountSimple("usb", &g_disk_usb)) usb = true;
+    if (info.arg[0] && fatMount("sd", &g_disk_sd, 0, FAT_CACHE)) sd = true;
+    if (info.arg[1] && fatMount("usb", &g_disk_usb, 0, FAT_CACHE)) usb = true;
 #else
     if (fatInitDefault()) { struct stat st; sd = !stat("sd:/", &st); usb = !stat("usb:/", &st); }
 #endif
@@ -76,21 +76,25 @@ int main(int argc, char **argv) {
     menu_say(g_title.title, "Loading ...");
 
 #ifdef ARMBOOT
-    #define LOW (600u << 10)                              // of the 3 MB, never needed once a title runs: the swap's tables
+    #define LOW (728u << 10)                              // of the 3 MB, never needed once a title runs: the swap's tables
     if (g_title.retail && USE_GX && (u32)SYS_GetArena1Lo() + LOW + 0x30000 < lo) { SYS_SetArena1Hi((void *)(lo - LOW)); g_vm_low = (u8 *)lo - LOW; g_vm_lowsize = LOW; }
     LOG("host memory: %u KB left", (unsigned)((u32)SYS_GetArena1Hi() - (u32)SYS_GetArena1Lo()) >> 10);
 #endif
-    u32 img = rpx_image_size(&g_title); Module m; bool big = g_title.retail;     // big: MEM1 and the foreground bucket go to paged memory
-    bool ok = img && take(&lo, hi, &g_image, img) && (big || (take(&lo, hi, &g_mem1, 0x200000) && take(&lo, hi, &g_fg, 0x40000)));
-    if (ok) { lo = (lo + 0xfff) & ~0xfff; u32 tx = (hi - lo) & ~31, cap = 8 << 20; if (tx > cap + 0x100000) { g_spare = (Region){ (void *)(lo + cap), tx - cap }; tx = cap; } g_tex = (Region){ (void *)lo, tx }; g_mem2 = (Region){ (void *)((lo2 + 0xfff) & ~0xfff), (hi2 & ~0xfff) - ((lo2 + 0xfff) & ~0xfff) }; }
+    u32 text = 0, img = rpx_image_size(&g_title, &text); Module m; bool big = g_title.retail;     // big: MEM1 and the foreground bucket go to paged memory
+#ifdef ARMBOOT
+    if (big && img && g_next && g_opt.swap != SWAP_OFF) { g_text.size = img; img = 0; }            // most of a retail title's code and tables rest at any time: they are paged like its heap
+#endif
+    bool ok = (img || g_text.size) && take(&lo, hi, &g_image, img) && (big || (take(&lo, hi, &g_mem1, 0x200000) && take(&lo, hi, &g_fg, 0x40000)));
+    if (ok) { lo = (lo + 0xfff) & ~0xfff; u32 tx = (hi - lo) & ~31, cap = g_text.size ? (USE_GX ? 5697 : 6593) << 10 : 8 << 20; if (tx > cap + 0x100000) { g_spare = (Region){ (void *)(lo + cap), tx - cap }; tx = cap; } g_tex = (Region){ (void *)lo, tx }; g_mem2 = (Region){ (void *)((lo2 + 0xfff) & ~0xfff), (hi2 & ~0xfff) - ((lo2 + 0xfff) & ~0xfff) }; }
     if (ok && big && USE_GX && g_mem2.size > 40 << 20) { g_mem2.size -= GPU_MEM; g_gpu = (Region){ (u8 *)g_mem2.base + g_mem2.size, GPU_MEM };
 #ifdef ARMBOOT
         #define LOW2 ((512u << 10) + 64)                        // compiled shaders take less than the software renderer's budget: packed pages go here
-        if (g_next && g_opt.swap != SWAP_OFF && g_tex.size > (6u << 20) + LOW2 / 2) { g_tex.size -= LOW2; g_vm_low2 = (u8 *)g_tex.base + g_tex.size; g_vm_low2size = LOW2; }
+        if (g_next && g_opt.swap != SWAP_OFF && g_tex.size > (5u << 20) + LOW2 / 2) { g_tex.size -= LOW2; g_vm_low2 = (u8 *)g_tex.base + g_tex.size; g_vm_low2size = LOW2; }
 #endif
     }
+    if (g_text.size) { g_vm_fr1 = g_spare.base; g_vm_fr1size = g_spare.size; g_spare = (Region){ 0 }; }
     more_memory();
-    LOG("image %uK, MEM1 heap %uK, texture cache %uK, MEM2 heap %uK, %s %uK", (unsigned)g_image.size >> 10, (unsigned)g_mem1.size >> 10, (unsigned)g_tex.size >> 10, (unsigned)g_mem2.size >> 10, g_spare_paged ? "swap window" : "spare MEM1", (unsigned)g_spare.size >> 10);
+    LOG("image %uK in RAM, MEM1 heap %uK, texture cache %uK, MEM2 heap %uK, %s %uK", (unsigned)g_image.size >> 10, (unsigned)g_mem1.size >> 10, (unsigned)g_tex.size >> 10, (unsigned)g_mem2.size >> 10, g_spare_paged ? "swap window" : "spare MEM1", (unsigned)g_spare.size >> 10);
     if (big && !g_mem1.size) { LOG("retail titles need a swap file"); ok = false; }
     ok = ok && rpx_load(&g_title, &m);
     if (!ok) { menu_say(g_title.title, big && !g_mem1.size ? "\3ERROR:\7 this title needs a swap file. Make one in the title list (Y)." : "\3ERROR:\7 this title could not be loaded (damaged, or too large for a Wii)."); KThreadSleepMs(5000); return 1; }

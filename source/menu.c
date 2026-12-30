@@ -13,7 +13,7 @@
 #include "opt.h"
 
 #define NAME "WiiU4Wii"
-#define VERSION "0.001"
+#define VERSION "0.002"
 VmExtent g_ext[256] ATTRIBUTE_ALIGN(32); int g_next, g_swapdev; u32 g_ram;
 
 // ---- the text screen ------------------------------------------------------
@@ -174,7 +174,7 @@ static void swap_screen(void) {                        // device, size, make
         }
         if ((k & K_A) && s_sel == 0) {
             menu_say("Swap file", "Making the swap file. 1024 MB can take some minutes, please wait ...");
-            bool ok = swap_make(usb, SIZES[size]); fatUnmount(usb ? "usb:" : "sd:"); fatMountSimple(usb ? "usb" : "sd", usb ? &g_disk_usb : &g_disk_sd);   // on the disk before it is looked up
+            bool ok = swap_make(usb, SIZES[size]); fatUnmount(usb ? "usb:" : "sd:"); fatMount(usb ? "usb" : "sd", usb ? &g_disk_usb : &g_disk_sd, 0, FAT_CACHE);   // on the disk before it is looked up
             g_swap_sd = !usb; swap_find(); if (ok) { opt_save_menu(); if (g_next <= 0) ok = false; }
             msg = ok ? GREEN "Done." WHITE : RED "ERROR:" WHITE " no room for it, or the disk cannot be written."; released();
         }
@@ -260,7 +260,7 @@ static int controls(const char *name) {
         value(1, "BUTTONS", g_opt.ab ? "A/B X/Y SWAPPED" : "STANDARD", "swapped: A acts as B, X as Y");
         value(2, "D-PAD", g_opt.dpad ? "ALSO LEFT STICK" : "STANDARD", "if a title only reads the stick");
         say(WHITE "\n    " CYAN "%-20s %-20s" WHITE "\n", "WII U GAMEPAD", "GAMECUBE PAD");
-        static const char *const M[][2] = { { "A B X Y", "A B X Y" }, { "D-pad, left stick", "D-pad, stick" }, { "Right stick", "C-stick" }, { "ZL ZR", "L R" }, { "+", "Start" }, { "Swap TV / GamePad", "Z" }, { "Leave the title", "Start + Z" } };
+        static const char *const M[][2] = { { "A B X Y", "A B X Y" }, { "D-pad, left stick", "D-pad, stick" }, { "Right stick", "C-stick" }, { "ZL ZR (L R)", "L R (with Z held)" }, { "+", "Start" }, { "Swap TV / GamePad", "Z" }, { "Leave the title", "Start + Z" } };
 #ifdef ARMBOOT
         for (int i = 0; i < 7; i++) say("    %-20s %s\n", M[i][0], M[i][1]);
         say("\n    Wii Remotes need the IOS version (Homebrew Channel).\n");

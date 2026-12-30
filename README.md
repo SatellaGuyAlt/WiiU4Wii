@@ -4,11 +4,12 @@ Runs Wii U software and games on an original Wii. The Wii U's main CPU is from t
 the Wii's, so game code runs natively instead of being interpreted; the operating system, the
 other two CPU cores and the graphics chip are emulated.
 
-Current version: **alpha 0.001**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
+Current version: **alpha 0.002**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
 
 | | |
 |---|---|
 | ![World map](screenshots/nsmbu-map.png) | ![Acorn Plains-1](screenshots/nsmbu-level-1.png) |
+| ![Minecraft](screenshots/minecraft-1.png) | ![Minecraft](screenshots/minecraft-2.png) |
 | ![Dynamismal](screenshots/dynamismal-2-level1.png) | ![Space Game](screenshots/spacegame-2-play.png) |
 
 ## FPS
@@ -17,21 +18,28 @@ Current version: **alpha 0.001**. Download: [Releases](https://github.com/geotic
 |---|---|---|
 | Dynamismal (homebrew) | **60** | playable |
 | Space Game (homebrew) | **30** | playable |
-| New Super Mario Bros. U, first level | **1.8** | runs, too slow to play |
-| New Super Mario Bros. U, world map | **0.5** | runs, too slow to play |
+| New Super Mario Bros. U, first level | **12** | runs, slow |
+| New Super Mario Bros. U, world map | **1.5** | runs, too slow to play |
+| Minecraft: Wii U Edition, menus | **19** | usable |
+| Minecraft: Wii U Edition, tutorial world | **2 to 3** | runs, too slow to play |
 
 Measured in a custom build of the Dolphin emulator (with ironic, a Starlet emulator). It has not been
-tested on a real Wii yet: that will probably be slower, and it may not start at all.
+tested on a real Wii yet: that will probably be slower, and it may not start at all. The USB drive was
+simulated as an SSD of 35 MB/s; a slow USB stick means longer loading and more stutter.
 
-## New in 0.001
+The FPS are pictures drawn per second. The game itself runs faster than that: 60 in the level and
+about 30 on the map. Both numbers are lower for the first 20 to 30 s after a level or the map has loaded.
 
-- Fixed wrong colours (cyan rocks, wrong rings, grey-green faces) and lighting that was too dark and flat.
-- The world map shows open levels in red and locked roads see-through, as it should.
-- The world map draws about 10% faster: 0.69 s for a picture instead of 0.76 s.
-- 2.9 MB more RAM for games.
-- The slow software drawing option is gone: retail games are always drawn by the Wii's GPU (shadows and reflections are still worked out on the CPU).
-- New compression: pages come out about 1-2% smaller, packing is 6-13% faster and unpacking 4-5% faster.
-- Large writes to the swap file are 12-27% faster. Reads are not faster.
+## New in 0.002
+
+- Minecraft: Wii U Edition starts: menus, inventory and the tutorial world work.
+- New Super Mario Bros. U: the first level is drawn at 12 FPS instead of 1.8, the world map at 1.5 instead of 0.5.
+- Scenery is kept on the Wii's GPU and only moved, instead of being worked out again for every picture.
+- Minecraft's terrain goes to the Wii's GPU straight from the game's memory, up to 950,000 corners a picture.
+- 12 MB more RAM for games: game code can be swapped too, and unused memory of the emulator goes to the game.
+- Swapping reads less than half as much from USB and reads ahead, so loading waits about a quarter less.
+- Fixed: a loading thread could be locked out for good, games could run 10% too fast, and the swap could damage
+  its own list of free memory when RAM was full.
 
 ## What you need
 
@@ -58,6 +66,9 @@ installed as an IOS, keep the Homebrew Channel as your way back. Swapping wears 
 |---|---|
 | A, B, X, Y, D-pad, stick | the same |
 | + | Start |
+| ZL, ZR | L, R |
+| L, R | Z + L, Z + R |
+| Right stick | C stick |
 | Switch TV / GamePad picture | Z |
 | Quit | Start + Z |
 
@@ -89,8 +100,9 @@ Kept for each title. The defaults are fine for most.
 ## Limits
 
 - Lighting in retail games is worked out at the corners of triangles, so fine light effects are missing.
-- New Super Mario Bros. U (EU) is the only retail game tested. The first level has not been finished.
-- Entering a level takes 30 to 40 s, and the screen can be grey for a moment.
+- Only two retail games are tested: New Super Mario Bros. U (EU), whose first level has not been finished, and
+  Minecraft: Wii U Edition without updates, in the tutorial world only.
+- Entering a level takes about 15 s, and the screen can be grey for a moment.
 - No networking, no GamePad picture in retail games, hardly any audio there.
 
 ## Build

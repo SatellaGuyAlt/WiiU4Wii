@@ -48,27 +48,33 @@ static void rname(int i, const V *p) {                        // the value in i 
 static void rflush(int st, bool end) {                        // before the interpreter (everything) or at the end (what others read)
     for (int i = 0; i < NR; i++) { if (end) for (int k = 0; k < NNM; k++) if (s_rg[i].nm[k] && !alive(s_rg[i].nm[k], st)) { s_rg[i].nm[k] = NULL; s_rg[i].dirty &= ~(1 << k); } rspill(i, !end); rdrop(i); }
 }
+static int s_jar;                                             // which index r10 holds, in bytes; -1: none
+static void jrel(u32 op, u32 d, const Src *s) {               // a uniform picked by an index register
+    u32 i = s->rel - 1, a = (u32)s->p; if (s_jar != (int)i) { u32 x = (u32)&s_ar[i]; J(DFORM(15, 12, 0, (x + 0x8000) >> 16)); J(DFORM(32, 10, 12, x)); J(21u << 26 | 10 << 21 | 10 << 16 | 4 << 11 | 27 << 1); s_jar = i; }
+    J(DFORM(15, 11, 10, (a + 0x8000) >> 16)); J(DFORM(op, d, 11, a));
+}
 static int jraw(const Src *s) {                               // operand as it is, in a register
+    if (s->rel) { int i = rnew(); jrel(48, 14 + i, s); return 14 + i; }
     int i = rfind(s->p); if (i < 0) { if (s->p == &k_const[0]) return F0; if (s->p == &k_const[1]) return F1; i = rnew(); jmem(48, 14 + i, s->p); s_rg[i].nm[0] = s->p; } s_rg[i].age = s_age; return 14 + i;
 }
 static u32 jf(u32 t, const Src *s) {                          // t: where it may go if it has to be changed first
     u32 r = jraw(s); if (s->abs) { J(FMR(t, r) - (72 << 1) + (264 << 1)); r = t; } if (s->neg) { J(FMR(t, r) - (72 << 1) + (40 << 1)); r = t; } return r;
 }
 static void ji(u32 r, const Src *s) {
-    int i = rfind(s->p); if (i >= 0 && s_rg[i].dirty) for (int k = 0; k < NNM; k++) if (s_rg[i].nm[k] == s->p && s_rg[i].dirty >> k & 1) { jmem(52, 14 + i, s->p); s_rg[i].dirty &= ~(1 << k); }
-    jmem(32, r, s->p); if (s->abs) J(21u << 26 | r << 21 | r << 16 | 1 << 6 | 31 << 1); if (s->neg) J(DFORM(27, r, r, 0x8000));
+    int i = s->rel ? -1 : rfind(s->p); if (i >= 0 && s_rg[i].dirty) for (int k = 0; k < NNM; k++) if (s_rg[i].nm[k] == s->p && s_rg[i].dirty >> k & 1) { jmem(52, 14 + i, s->p); s_rg[i].dirty &= ~(1 << k); }
+    if (s->rel) jrel(32, r, s); else jmem(32, r, s->p); if (s->abs) J(21u << 26 | r << 21 | r << 16 | 1 << 6 | 31 << 1); if (s->neg) J(DFORM(27, r, r, 0x8000));
 }
 static void jmods(const Alu *q, u32 r) {
     if (q->omod == 1 || q->omod == 2) J(FA(r, r, 0, r, 21)); if (q->omod == 2) J(FA(r, r, 0, r, 21));
     if (q->omod == 3) { jmem(48, 10, &k_const[4]); J(FA(r, r, 10, 0, 25)); }
     if (q->clamp) { J(FD(r, r, r, F0, 23)); J(FA(10, F1, 0, r, 20)); J(FD(r, 10, r, F1, 23)); }
 }
-static bool predop(u32 op) { return op >= 0x20 && op <= 0x23; }
+static bool predop(u32 op) { return (op >= 0x20 && op <= 0x23) || (op >= 0x42 && op <= 0x45); }
 static bool jok(const Alu *q) {
-    if (q->drel) return false; for (int i = 0; i < q->n; i++) if (q->s[i].rel) return false;
+    if (q->drel) return false; for (int i = 0; i < q->n; i++) if (q->s[i].rel && ((u32)(q->s[i].p - &s_R[0][0][0]) < 1280 || (u32)(q->s[i].p - s_pv) < 5)) return false;
     if (q->op3) return (q->op >= 0x10 && q->op <= 0x1a) || (q->op >= 0x1c && q->op <= 0x1e);
     if (predop(q->op) || (q->op >= 0x2c && q->op <= 0x2f)) return true;
-    if (q->exec) return false;
+    if (q->exec) return false; if (q->op == 0x18 || q->op == 0x60) return !q->clamp && !q->omod;
     if (q->op <= 0x0f || q->op == 0x19 || q->op == 0x1a || (q->op >= 0x30 && q->op <= 0x35) || (q->op >= 0x3a && q->op <= 0x3d) || q->op == 0x50 || q->op == 0x51) return true;
     return q->op == 0x10 || q->op == 0x14 || (q->op >= 0x61 && q->op <= 0x6a) || q->op == 0x6b || q->op == 0x6c || (q->op >= 0x6e && q->op <= 0x72);
 }
@@ -80,9 +86,9 @@ static float jsin(float a) { return sinf(a * 6.2831853f); } static float jcos(fl
 static float s_e2[65], s_l2[129];
 static float jexp(float a) { if (!(a > -126)) return 0; if (a > 127.9f) return 3.4e38f; int i = ifloor(a * 64); float f = (a - i * (1 / 64.f)) * .69314718f; V v = { .f = s_e2[i & 63] * (1 + f * (1 + f * (.5f + f * (1 / 6.f)))) }; v.u += (i >> 6) << 23; return v.f; }
 static float jlog(float a) { if (!(a > 0)) return -3.4e38f; V v = { .f = a }; int e = (int)(v.u >> 23) - 127, i = (v.u >> 16 & 127); if (e == -127 || e == 128) return log2f(a); v.u = (v.u & 0x7fffff) | 0x3f800000; float c = 1 + i * (1 / 128.f), t = (v.f - c) / (v.f + c); return e + s_l2[i] + t * (2.8853901f + t * t * .96179669f); }
-static void jcall(const void *f) { J(18u << 26 | (((u32)f - (u32)s_jp) & 0x03fffffc) | 1); }
+static void jcall(const void *f) { J(18u << 26 | (((u32)f - (u32)s_jp) & 0x03fffffc) | 1); s_jar = -1; }
 static u32 *jstart(int st) {
-    u32 *start = s_jpool; if (s_je0 - s_jpool < 256) return NULL; s_jp = start; s_je = s_je0; s_jb0 = (u32)s_R[st]; s_jb1 = (u32)L.ur[st]; memset(s_rg, 0, sizeof s_rg); s_age = 1;
+    u32 *start = s_jpool; if (s_je0 - s_jpool < 256) return NULL; s_jp = start; s_je = s_je0; s_jb0 = (u32)s_R[st]; s_jb1 = (u32)L.ur[st]; memset(s_rg, 0, sizeof s_rg); s_age = 1; s_jar = -1;
     J(DFORM(37, 1, 1, -24)); J(0x7c0802a6); J(DFORM(36, 0, 1, 28)); J(DFORM(36, 30, 1, 16)); J(DFORM(36, 31, 1, 20)); jbase(); return start;
 }
 static void *jend(u32 *start) {
@@ -106,11 +112,14 @@ static void rpurge(const Alu *q, const Alu *e) { for (int i = 0; i < NR; i++) fo
 static void jclause(const Alu *q, u32 n, int st) {
     const Alu *e = q + n;
     while (q < e) {
-        const Alu *g = q, *l = q; while (!l->last) l++; bool ok = true; int calls = 0, ints = 0; for (const Alu *k = g; k <= l; k++) { if (!jok(k)) ok = false; if (k->op3) continue; if ((k->op >= 0x61 && k->op <= 0x63) || k->op == 0x6e || k->op == 0x6f) calls++; if ((k->op >= 0x0c && k->op <= 0x0f) || k->op == 0x19 || (k->op >= 0x30 && k->op <= 0x3d) || k->op == 0x6b || k->op >= 0x70) ints++; }
+        const Alu *g = q, *l = q; while (!l->last) l++; bool ok = true; int calls = 0, ints = 0; for (const Alu *k = g; k <= l; k++) { if (!jok(k)) ok = false; if (k->op3) continue; if ((k->op >= 0x61 && k->op <= 0x63) || k->op == 0x6e || k->op == 0x6f) calls++; if ((k->op >= 0x0c && k->op <= 0x0f) || (k->op >= 0x18 && k->op <= 0x19) || k->op == 0x60 || (k->op >= 0x42 && k->op <= 0x45) || (k->op >= 0x30 && k->op <= 0x3d) || k->op == 0x6b || k->op >= 0x70) ints++; }
         if (calls && ints) ok = false;                                         // a call would lose the integer results
         s_jgroups++; q = l + 1;
         if (!ok) {
             { Alu *c = take((l - g + 1) * sizeof *c); if (!c) { s_jp = s_je; return; } memcpy(c, g, (l - g + 1) * sizeof *c); l = c + (l - g); g = c; }      // the decoded shader is thrown away, these are still needed
+#ifdef PROF
+            { static u32 seen[64]; static int ns; for (const Alu *k = g; k <= l; k++) if (!jok(k)) { bool gp = false; for (int j = 0; j < k->n; j++) if (k->s[j].rel) gp = true; u32 w = k->op | k->op3 << 8 | k->exec << 9 | k->drel << 11 | gp << 12 | st << 13 | k->clamp << 14; int i = 0; while (i < ns && (seen[i] & 0xffff) != w) i++; if (i == ns && ns < 64) seen[ns++] = w; if (i < 64) { seen[i] += 1 << 16; if ((seen[i] >> 16) == 1 || (seen[i] >> 16) == 50) SYS_Report("SLOWOP %02x op3 %d exec %d drel %d rel %d st %d clamp %d x%u calls %d ints %d\n", k->op, k->op3, k->exec, k->drel, gp, st, k->clamp, (unsigned)(seen[i] >> 16), calls, ints); } } }
+#endif
             rflush(st, false); s_jslow++; J(DFORM(14, 5, 3, 0)); J(DFORM(15, 3, 0, (u32)g >> 16)); J(DFORM(24, 3, 3, (u32)g)); J(DFORM(14, 4, 0, l - g + 1));
             jcall(alu); continue;
         }
@@ -140,8 +149,9 @@ static void jclause(const Alu *q, u32 n, int st) {
                 if (k->op == 0x14) J(FMR(f, 13)); else J(FA(f, A, 0, 13, 20)); break;
             case 0x19: if (s[0].abs | s[0].neg | k->clamp | k->omod) { A = jf(0, &s[0]); RES(); J(FMR(f, A)); }
                 else { A = jraw(&s[0]); if (A < 14 || A >= F0 || s_rg[A - 14].pin) { RES(); J(FMR(f, A)); } else { rr[u] = A - 14; s_rg[A - 14].pin = 1; } } break;     // just another name for it
+            case 0x18: case 0x60: ji(r, &s[0]); fl = false; break;
             case 0x1a: RES(); J(FMR(f, F0)); break;
-            case 0x20 ... 0x23: A = jf(0, &s[0]); B = jf(1, &s[1]); RES(); J(FCMP(A, B)); J(FMR(f, F1)); if (k->exec & 1) J(DFORM(14, 9, 0, 0)); { static const u8 bo[4] = { 4, 4, 12, 12 }, bi[4] = { 2, 1, 0, 2 }; J(BC(bo[k->op & 3], bi[k->op & 3], k->exec & 1 ? 12 : 8)); } J(FMR(f, F0)); if (k->exec & 1) { J(DFORM(14, 9, 0, 1)); J(DFORM(36, 9, 1, 8)); pr = k; } break;
+            case 0x42 ... 0x45: case 0x20 ... 0x23: if (k->op >= 0x42) { ji(9, &s[0]); ji(0, &s[1]); RES(); J(XF(0, 9, 0, 0)); } else { A = jf(0, &s[0]); B = jf(1, &s[1]); RES(); J(FCMP(A, B)); } J(FMR(f, F1)); if (k->exec & 1) J(DFORM(14, 9, 0, 0)); { static const u8 bo[4] = { 4, 4, 12, 12 }, bi[4] = { 2, 1, 0, 2 }; J(BC(bo[(k->op - (k->op >= 0x42 ? 2 : 0)) & 3], bi[(k->op - (k->op >= 0x42 ? 2 : 0)) & 3], k->exec & 1 ? 12 : 8)); } J(FMR(f, F0)); if (k->exec & 1) { J(DFORM(14, 9, 0, 1)); J(DFORM(36, 9, 1, 8)); pr = k; } break;
             case 0x2c ... 0x2f: A = jf(0, &s[0]); B = jf(1, &s[1]); RES(); J(DFORM(14, 9, 0, 1)); J(DFORM(15, 12, 0, ((u32)&s_kill + 0x8000) >> 16)); J(FCMP(A, B)); J(FMR(f, F0)); jbtrue(k->op & 3); J(DFORM(38, 9, 12, (u32)&s_kill)); break;
             case 0x30 ... 0x35: ji(9, &s[0]); if (k->op != 0x33) ji(0, &s[1]);
                 J(k->op == 0x30 ? XF(9, r, 0, 28) : k->op == 0x31 ? XF(9, r, 0, 444) : k->op == 0x32 ? XF(9, r, 0, 316) : k->op == 0x33 ? XF(9, r, 9, 124) : k->op == 0x34 ? XF(r, 9, 0, 266) : XF(r, 0, 9, 40)); fl = false; break;
@@ -176,6 +186,7 @@ static void jclause(const Alu *q, u32 n, int st) {
             else { if (k->wm) { rkill(k->d); jmem(36, 4 + u, k->d); } if (pv[u]) jmem(36, 4 + u, &s_pv[u]); }
         }
         if (!g->op3 && (g->op == 0x50 || g->op == 0x51)) for (int u = 0; u < 4; u++) if (pv[u] && !isf[u]) rname(rr[g->unit], &s_pv[u]);
+        for (const Alu *k = g; k <= l; k++) if (!k->op3 && (k->op == 0x18 || k->op == 0x60)) { jmem(36, 4 + k->unit, &s_ar[k->chan]); s_jar = -1; }
         for (int i = 0; i < NR; i++) s_rg[i].pin = 0;
         if (s_whole) rpurge(q, e);
     }
@@ -185,7 +196,7 @@ static void rsync(const V *p) { int i = rfind(p); if (i >= 0) for (int k = 0; k 
 static void (*jitall(Sh *s))(void) {
     for (int i = 0; i < s->ncf; i++) { const Cf *c = &s->cf[i];                // only straight lines
         if (c->type == C_CTL && c->op) return NULL; if (c->type != C_ALU) continue; if (c->op != 8) return NULL;
-        for (u32 k = 0; k < c->n; k++) { if (c->a[k].drel || (!c->a[k].op3 && c->a[k].exec & 1)) return NULL; for (int j = 0; j < c->a[k].n; j++) if (c->a[k].s[j].rel) return NULL; } }
+        for (u32 k = 0; k < c->n; k++) { if (c->a[k].drel || (!c->a[k].op3 && c->a[k].exec & 1)) return NULL; for (int j = 0; j < c->a[k].n; j++) if (c->a[k].s[j].rel && INGPR(c->a[k].s[j].p, s->st)) return NULL; } }
     u32 *start = jstart(s->st); if (!start) return NULL; s_whole = true; s_jsh = s;
     for (s_jcf = 0; s_jcf < s->ncf; s_jcf++) { const Cf *c = &s->cf[s_jcf];
         if (c->type == C_ALU) { for (int u = 0; u < 5; u++) rkill(&s_pv[u]); J(DFORM(14, 3, 0, 1)); jclause(c->a, c->n, s->st); }

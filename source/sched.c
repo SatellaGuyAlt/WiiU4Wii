@@ -37,7 +37,9 @@ typedef struct HThread {
     OSThread *g;
     s8 core, prio;
     bool used, host, reap, live;     // live: known to the kernel
+    u64 since;                  // waits for a mutex from then on, 0: does not
     OSThread dummy;             // backing OSThread for host-side threads
+    u8 *tls;                                       // its own variables, once it has asked for them
 } HThread;
 
 static HThread s_thr[MAXTHR];
@@ -68,6 +70,18 @@ static void core_lists(void) {      // IRQs off; after a thread comes, goes or m
 }
 static bool core_ready(int c) { for (int i = 0; i < s_non[c]; i++) if (s_thr[s_on[c][i]].kt.state == KTHR_STATE_RUNNING) return true; return false; }
 static u16 hostprio(HThread *h) { return (h->core == s_front ? BAND_FRONT : BAND_BACK) + h->prio; }
+// The kernel sorts a sleeping thread in again among those that wait with it. The head of that list lies in the title's
+// memory, which may be swapped out just now, and tick() cannot wait for it: such a thread keeps its place there.
+static void setprio(KThread *t, u16 p) {
+    extern KThread *s_firstThread; u32 lv = IRQ_Disable();
+    if (t->state != KTHR_STATE_WAITING || !VM_IS(t->wait.queue)) { IRQ_Restore(lv); KThreadSetPrio(t, p); return; }
+    t->baseprio = p; if (t->waiters.next && t->waiters.next->prio < p) p = t->waiters.next->prio;
+    if (t->prio != p) {                                              // the list of all threads is in order of this number
+        KThread **q = &s_firstThread; while (*q && *q != t) q = &(*q)->next; if (*q) *q = t->next;
+        t->prio = p; q = &s_firstThread; while (*q && (*q)->prio <= p) q = &(*q)->next; t->next = *q; *q = t;
+    }
+    IRQ_Restore(lv);
+}
 
 #ifdef CORES    // make CORES=1: every 5 s, where did the time of each core go?
 static struct { u64 core[3], host, idle, tick; u32 sw, cross, ticks, moves, yield, sleep, spin, tryf, time, skipped, waited; } s_c;
@@ -94,20 +108,24 @@ void stat_time(void) { STAT(time); }
 #define STAT(f) (void)0
 #endif
 #ifdef PROF     // make PROF=1: sample the interrupted PC every tick, dump every 8 s
-static u32 s_prof[8000]; static int s_nprof;
+static u32 s_prof[2000]; static int s_nprof;
 #endif
 // Setting the priority of a thread the kernel does not know (not prepared yet, or
 // already finished) links it into the run list, and a second link makes a loop.
 #define LIVE(h) ((h)->used && (h)->live && !(h)->host && (h)->kt.state >= KTHR_STATE_RUNNING)
+// A thread off the main core that has had something to do for most of a second with
+// hardly a pause: with no 3D on screen that is a loading screen which computes (Minecraft's worlds).
+bool g_latte_computes; static u16 s_run[MAXTHR];
 static void tick(KTickTask *t) {
 #ifdef CORES
     u64 t0 = PPCGetTickCount();
 #endif
 #ifdef PROF
-    extern u32 g_latte_skip; if (!g_latte_skip) { u32 p = *(vu32 *)0x800000D0; s_prof[s_nprof++] = p; }
-    if (s_nprof == 8000) { s_nprof = 0; for (int i = 0; i < 8000; i += 8) SYS_Report("PROF %08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)s_prof[i], (unsigned)s_prof[i+1], (unsigned)s_prof[i+2], (unsigned)s_prof[i+3], (unsigned)s_prof[i+4], (unsigned)s_prof[i+5], (unsigned)s_prof[i+6], (unsigned)s_prof[i+7]); }
+    extern u32 g_latte_skip, g_prof_lv, g_prof_c[2][2]; u32 pc_ = *(vu32 *)0x800000D0; { bool idle = pc_ >> 28 == 8 && *(u32 *)pc_ == 0x48000000; g_prof_c[!!g_latte_skip][idle]++; }
+    if (g_prof_lv) s_prof[s_nprof++] = pc_ & ~3 | !!g_latte_skip;
+    if (s_nprof == 2000) { s_nprof = 0; for (int i = 0; i < 2000; i += 8) SYS_Report("PROF %08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)s_prof[i], (unsigned)s_prof[i+1], (unsigned)s_prof[i+2], (unsigned)s_prof[i+3], (unsigned)s_prof[i+4], (unsigned)s_prof[i+5], (unsigned)s_prof[i+6], (unsigned)s_prof[i+7]); }
 #endif
-#ifdef WATCH    // make WATCH=1: every 8 s, where is each guest thread?
+#if WATCH > 1   // -DWATCH=2: every 8 s, where is each guest thread? (Printing from the timer can block the log.)
     static u32 s_w; if (++s_w % 8000 == 0) {
         extern void latte_stat(void); latte_stat();
         for (int i = 0; i < MAXTHR; i++) if (s_thr[i].used && !s_thr[i].host) {
@@ -120,6 +138,8 @@ static void tick(KTickTask *t) {
     static bool was[3]; static int age;
     bool now[3]; int next = s_front; age++;
     for (int c = 0; c < 3; c++) now[c] = core_ready(c);
+    bool comp = false; for (int c = 0; c < 3; c += 2) for (int i = 0; i < s_non[c]; i++) { int h = s_on[c][i]; if (s_thr[h].kt.state != KTHR_STATE_RUNNING) s_run[h] -= s_run[h] < 3 ? s_run[h] : 3; else if (s_run[h] < 1200) s_run[h]++; comp |= s_run[h] >= 900; }
+    g_latte_computes = comp;
     for (int i = 1; i < 3 && next == s_front; i++) {
         int c = (s_front + i) % 3;
         if (now[c] && (!now[s_front] || !was[c] || age >= SLICE)) next = c;
@@ -131,10 +151,10 @@ static void tick(KTickTask *t) {
         s_front = next; age = 0; STAT(moves);
         for (int j = 0; j < 2; j++) {         // raise first, then demote: never an empty front band
             int c = j ? old : next;
-            for (int i = 0; i < s_non[c]; i++) { HThread *h = &s_thr[s_on[c][i]]; if (LIVE(h) && h != s_last) KThreadSetPrio(&h->kt, hostprio(h)); }
+            for (int i = 0; i < s_non[c]; i++) { HThread *h = &s_thr[s_on[c][i]]; if (LIVE(h) && h != s_last) setprio(&h->kt, hostprio(h)); }
         }
     }
-    if (s_last && PPCGetTickCount() >= s_last_end) { HThread *h = s_last; s_last = NULL; KThreadSetPrio(&h->kt, hostprio(h)); }
+    if (s_last && PPCGetTickCount() >= s_last_end) { HThread *h = s_last; s_last = NULL; setprio(&h->kt, hostprio(h)); }
     if (s_alarms && s_alarms->nextFire <= (OSTime)PPCGetTickCount()) KThrQueueUnblockAllByValue(&s_alarmq, 0);
 #ifdef CORES
     s_c.tick += PPCGetTickCount() - t0; s_c.ticks++;
@@ -184,27 +204,42 @@ void *sched_host_thread(void (*fn)(void), int prio, const char *name) {
 // about the last 32 frames (music alone needs some 60 KB), or the others had more to do
 // than fits in that one frame, in the last 15. Counted in frames, not in time: one slow
 // picture, during which the loader cannot run, would outlast any short time. A loading
-// screen that only computes is not recognised.
+// screen that only computes shows by g_latte_computes, see tick().
 size_t sched_fread(void *p, size_t n, FILE *f) {
     size_t r = fread(p, 1, n, f);
     LOCK(); s_readsum += r; if (s_readsum > 1 << 20) s_readsum = 1 << 20; UNLOCK();
     return r;
 }
+#ifdef PROF
+void sched_runs(void) { char b[200]; int k = 0; b[0] = 0; for (int i = 0; i < MAXTHR; i++) if (s_run[i]) k += snprintf(b + k, sizeof b - k, " %d:%u", i, s_run[i]); SYS_Report("RUNS%s%s\n", b, g_latte_computes ? " computes" : ""); }
+void sched_dump(void) {                                           // where is each of the title's threads?
+    for (int i = 0; i < MAXTHR; i++) if (s_thr[i].used && !s_thr[i].host) {
+        KThread *k = &s_thr[i].kt; u32 sp = k->ctx.gpr[1], bt[10] = { 0 };
+        for (int j = 0; j < 10 && ((sp >= 0x80000000 && sp < 0x81800000) || (sp >= 0x40000000 && sp < 0x80000000)) && !(sp & 3); j++) { sp = *(u32 *)sp; if (sp < 0x40000000 || sp >= 0x81800000) break; bt[j] = ((u32 *)sp)[1]; }
+        SYS_Report("THR %d core %d prio %d state %d on %08x | %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", i, s_thr[i].core, s_thr[i].prio, k->state, (unsigned)k->wait.queue, (unsigned)bt[0], (unsigned)bt[1], (unsigned)bt[2], (unsigned)bt[3], (unsigned)bt[4], (unsigned)bt[5], (unsigned)bt[6], (unsigned)bt[7], (unsigned)bt[8], (unsigned)bt[9]);
+    }
+}
+#endif
+extern u32 g_latte_skip; bool latte_begin(void); bool g_latte_due, g_latte_solid, g_latte_deep; u8 g_latte_new;         // new: frames since a picture was drawn, during which the others have work left over
 void sched_vsync(void) {
     static u64 due; const u32 frame = PPCUsToTicks(16683), most = PPCMsToTicks(500);
     u64 now = PPCGetTickCount(); HThread *me = self();
     { LOCK(); s_readsum -= s_readsum >> 5; UNLOCK(); }
-    bool loads = s_readsum > 256 << 10 || s_crowded; if (s_crowded) s_crowded--;
+    bool loads = ((s_readsum > 256 << 10 || s_crowded) && !g_latte_solid) || (g_latte_computes && !g_latte_deep); if (s_crowded) s_crowded--; if (g_latte_new) g_latte_new--;
     if (g_opt.catchup && due && !loads && is_ours(me)) {
         due += frame; if (now > due + most) due = now - most;
         if (now >= due && !s_last) {
             STAT(skipped); LOCK(); s_last = me; s_last_end = now + frame;
             KThreadSetPrio(&me->kt, KTHR_MIN_PRIO);          // comes back when nobody else can run, or by tick()
-            if (s_last == me) s_last = NULL; else s_crowded = 15;     // tick() took us back: the others are still busy
+            if (s_last == me) s_last = NULL; else if (!g_latte_new) s_crowded = 15;     // tick() took us back: the others are still busy
             KThreadSetPrio(&me->kt, hostprio(me)); UNLOCK(); return;
         }
     }
-    VIDEO_WaitVSync(); STAT(waited); due = PPCGetTickCount();
+    // In time again after a picture: the next one starts here, or if something of this frame has been drawn already,
+    // with the frame after. This frame does not wait: the picture, or the wait after a quick one, makes up for it.
+    if (!loads && now < due && g_latte_skip && !g_latte_due) { if (!latte_begin()) g_latte_due = true; return; }
+    int n = 0; do VIDEO_WaitVSync(); while (g_opt.catchup && !loads && is_ours(me) && PPCGetTickCount() + frame / 2 < due && ++n < 3);
+    STAT(waited); due = PPCGetTickCount();
 }
 
 // ---- alarms ------------------------------------------------------------
@@ -285,11 +320,25 @@ static sptr thread_main(void *arg) {
     thread_exit(g->entryPoint((int)g->context.gpr[3], (void *)g->context.gpr[4]));
     return 0;
 }
+// ---- thread-local variables, and the C library's locks ------------------
+u8 *g_tls; u32 g_tls_init, g_tls_size;             // first values of the title's thread-local variables; set by the loader
+static u8 *s_tls[MAXTHR]; static bool s_tlsnew[MAXTHR];
+void *title_alloc(u32 n, s32 align); void title_free(void *p);
+static void *__tls_get_addr_(const u32 *ix) {
+    HThread *h = self(); if (is_ours(h) && h->tls) return h->tls + ix[1]; int i = is_ours(h) ? h - s_thr : 0;
+    if (!s_tls[i]) { if (!(s_tls[i] = title_alloc(g_tls_size + 32, 32))) return NULL; s_tlsnew[i] = true; }
+    if (s_tlsnew[i]) { s_tlsnew[i] = false; memset(s_tls[i], 0, g_tls_size); memcpy(s_tls[i], g_tls, g_tls_init); }
+    if (is_ours(h)) h->tls = s_tls[i]; return s_tls[i] + ix[1];
+}
+static void ghs_mtx_lock(OSMutex **m), ghs_mtx_unlock(OSMutex **m);
+static void ghs_mtx_init(OSMutex **m) { *m = title_alloc(sizeof(OSMutex), 8); if (*m) { memset(*m, 0, sizeof **m); (*m)->tag = OS_MUTEX_TAG; } }
+static void ghs_mtx_dst(OSMutex **m) { if (*m) title_free(*m); *m = NULL; }
 static BOOL OSCreateThread_(OSThread *t, OSThreadEntryPointFn entry, int32_t argc, void *argv, void *stack,
                             uint32_t size, int32_t prio, OSThreadAttributes attr) {
     HThread *h = slot();
     vm_pin((u8 *)stack - size, size);              // exceptions run on the thread's stack
     if (!h) { LOG("out of thread slots"); return FALSE; }
+    s_tlsnew[h - s_thr] = true; h->tls = NULL;
     memset(t, 0, sizeof *t);
     int aff = attr & 7;
     if (!aff) aff = 1 << self()->core;
@@ -356,14 +405,14 @@ static BOOL OSSetThreadPriority_(OSThread *t, int32_t p) {
     HThread *h = H_(t);
     if (p < 0 || p > 31 || !h) return FALSE;
     t->priority = t->basePriority = p; h->prio = p;
-    if (LIVE(h)) KThreadSetPrio(&h->kt, hostprio(h));
+    if (LIVE(h)) setprio(&h->kt, hostprio(h));
     return TRUE;
 }
 static BOOL OSSetThreadAffinity_(OSThread *t, uint32_t a) {
     HThread *h = H_(t); a &= 7;
     if (!a || !h) return FALSE;
     t->attr = (t->attr & ~7) | a;
-    if (!(a & (1 << h->core))) { LOCK(); h->core = a & 4 ? 2 : a & 1 ? 0 : 1; core_lists(); if (LIVE(h)) KThreadSetPrio(&h->kt, hostprio(h)); UNLOCK(); }
+    if (!(a & (1 << h->core))) { LOCK(); h->core = a & 4 ? 2 : a & 1 ? 0 : 1; core_lists(); if (LIVE(h)) setprio(&h->kt, hostprio(h)); UNLOCK(); }
     return TRUE;
 }
 static int32_t  OSGetThreadPriority_(OSThread *t) { return t->priority; }
@@ -393,8 +442,8 @@ static Mx mx(OSMutex *m) { return (Mx){ KQ(m->queue), &m->owner, &m->count }; }
 static Mx fmx(OSFastMutex *m) { u32 *w = (u32 *)m; return (Mx){ KQ(m->queue), (OSThread **)&w[5], (int32_t *)&w[6] }; }
 
 static void mx_lock(Mx m, int32_t n) {          // IRQs off
-    OSThread *me = OSGetCurrentThread_();
-    while (*m.owner && *m.owner != me) KThrQueueBlock(m.q, 1);
+    OSThread *me = OSGetCurrentThread_(); HThread *h = self();
+    if (*m.owner && *m.owner != me) { if (is_ours(h)) h->since = PPCGetTickCount(); do KThrQueueBlock(m.q, 1); while (*m.owner && *m.owner != me); if (is_ours(h)) h->since = 0; }
     *m.owner = me; *m.count += n;
 }
 static bool mx_try(Mx m) {
@@ -405,13 +454,19 @@ static bool mx_try(Mx m) {
 static void mx_unlock(Mx m, bool all) {
     if (*m.owner != OSGetCurrentThread_()) return;
     if (all) *m.count = 0; else --*m.count;
-    if (!*m.count) { *m.owner = NULL; KThrQueueUnblockOneByValue(m.q, 1); }
+    if (*m.count) return;
+    // Who has waited for long gets it right here. A main thread that lets go of its lock only to take it again,
+    // and sleeps while it holds it, would otherwise keep all others out for good.
+    HThread *w = (HThread *)m.q->next; *m.owner = is_ours(w) && w->g && w->since && PPCGetTickCount() - w->since > PPCMsToTicks(50) ? w->g : NULL;
+    KThrQueueUnblockOneByValue(m.q, 1);
 }
 static void OSInitMutexEx_(OSMutex *m, const char *n) { memset(m, 0, sizeof *m); m->tag = OS_MUTEX_TAG; m->name = n; }
 static void OSInitMutex_(OSMutex *m) { OSInitMutexEx_(m, NULL); }
 static void OSLockMutex_(OSMutex *m) { LOCK(); mx_lock(mx(m), 1); UNLOCK(); }
+static void ghs_mtx_lock(OSMutex **m) { if (!*m) ghs_mtx_init(m); if (*m) OSLockMutex_(*m); }
 static BOOL OSTryLockMutex_(OSMutex *m) { LOCK(); BOOL r = mx_try(mx(m)); UNLOCK(); return r; }
 static void OSUnlockMutex_(OSMutex *m) { LOCK(); mx_unlock(mx(m), false); UNLOCK(); }
+static void ghs_mtx_unlock(OSMutex **m) { if (*m) OSUnlockMutex_(*m); }
 static void OSFastMutex_Init_(OSFastMutex *m, const char *n) { memset(m, 0, sizeof *m); m->tag = OS_FAST_MUTEX_TAG; m->name = n; }
 static void OSFastMutex_Lock_(OSFastMutex *m) { LOCK(); mx_lock(fmx(m), 1); UNLOCK(); }
 static BOOL OSFastMutex_TryLock_(OSFastMutex *m) { LOCK(); BOOL r = mx_try(fmx(m)); UNLOCK(); return r; }
@@ -548,6 +603,7 @@ int guest_main(int argc, void *arg) {
 
 #define U(n) { #n, (void *)n##_ }
 const HleSym sym_os[] = {
+    { "__tls_get_addr", (void *)__tls_get_addr_ }, { "__ghs_mtx_init", (void *)ghs_mtx_init }, { "__ghs_mtx_dst", (void *)ghs_mtx_dst }, { "__ghs_mtx_lock", (void *)ghs_mtx_lock }, { "__ghs_mtx_unlock", (void *)ghs_mtx_unlock }, { "__ghs_flock_create", (void *)ghs_mtx_init }, { "__ghs_flock_destroy", (void *)ghs_mtx_dst },
     U(OSCreateAlarm), U(OSCreateAlarmEx), U(OSSetAlarm), U(OSSetPeriodicAlarm), U(OSCancelAlarm), U(OSSetAlarmUserData), U(OSGetAlarmUserData),
     U(OSCreateThread), U(OSResumeThread), U(OSSuspendThread), U(OSJoinThread), U(OSDetachThread), U(OSGetCurrentThread),
     U(OSGetDefaultThread), U(OSRunThread), U(OSSetThreadPriority), U(OSGetThreadPriority), U(OSSetThreadAffinity), U(OSGetThreadAffinity),

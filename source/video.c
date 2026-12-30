@@ -46,13 +46,15 @@ static void fps(void) {                                     // frames of the tit
     else if (ms >= 1000) { u32 f = (g_frames - n0) * 100000ull / ms; snprintf(s, sizeof s, "FPS %u.%02u", (unsigned)f / 100, (unsigned)f % 100); t0 = t; n0 = g_frames; }
     gfx_begin2d(640, 480); gfx_quad(16, 18, 92, 20, 0x000000ff); gfx_text(20, 20, 8, 16, 0xffff00ff, s);
 }
-void video_present(bool vsync) {
-    g_frames++; if (g_opt.fps && !g_in_menu) fps();
-    GX_DrawDone();
-    s_cur ^= 1;
-    GX_CopyDisp(s_xfb[s_cur], GX_FALSE); GX_DrawDone();
+void video_copy(void) {                                     // the frame buffer as it is now will be the next picture
+    if (g_opt.fps && !g_in_menu) fps();
+    GX_DrawDone(); GX_CopyDisp(s_xfb[s_cur ^ 1], GX_FALSE); GX_DrawDone();
+}
+void video_present(bool vsync) { video_copy(); video_flip(vsync); }
+void video_flip(bool vsync) {
+    g_frames++; s_cur ^= 1;
     VIDEO_SetNextFramebuffer(s_xfb[s_cur]); VIDEO_Flush();
-    if (vsync) VIDEO_WaitVSync();
+    static u64 last; u64 now = PPCGetTickCount(); if (vsync && now - last < PPCMsToTicks(34)) VIDEO_WaitVSync(); last = now;       // a slow picture has nothing to wait for
 }
 static void vtx(bool tex) {
     GX_ClearVtxDesc();

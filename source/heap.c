@@ -6,7 +6,7 @@
 #include <coreinit/memfrmheap.h>
 #include <ogc/cache.h>
 
-Region g_mem1, g_fg, g_mem2, g_tex, g_image, g_spare, g_gpu;
+Region g_mem1, g_fg, g_mem2, g_tex, g_image, g_text, g_spare, g_gpu;
 bool g_spare_paged;
 static void *s_more;                             // second part of the default heap
 void *g_guest_heaps[3];
@@ -85,9 +85,7 @@ void xheap_free(void *heap, void *p) {
     else LOG("bad free %p", p);
     unlock(h);
 }
-#ifdef PROF
 unsigned xheap_used(void *heap, unsigned *total) { XHeap *h = heap; u32 n = 0; *total = 0; if (!h) return 0; lock(h); for (Blk *b = h->first; b; b = b->next) if (b->used) n += b->size + sizeof(Blk); *total = h->end - (u32)h; unlock(h); return n; }
-#endif
 u32 xheap_largest(void *heap, u32 align) {
     XHeap *h = heap; u32 best = 0;
     if (!h || h->tag != XTAG) return 0;
@@ -125,6 +123,12 @@ static u32 MEMGetAllocatableSizeForFrmHeapEx_(FHeap *h, int align) {
     u32 p = UP(h->lo, align < 4 ? 4 : align);
     return p < h->hi ? h->hi - p : 0;
 }
+#ifdef PROF
+u32 g_hp[8];
+#define HP(i, n) (g_hp[i]++, g_hp[(i) + 1] += (n))
+#else
+#define HP(i, n)
+#endif
 static void MEMFreeToFrmHeap_(FHeap *h, u32 mode) {
     if (!h || h->tag != FTAG) return;
     if (mode & 1) { h->lo = h->base; h->st = NULL; }
@@ -158,8 +162,8 @@ static void *def_alloc_ex(u32 n, s32 a) {
 }
 static void *def_alloc(u32 n) { return def_alloc_ex(n, 64); }
 static void  def_free(void *p) { xheap_free(in_more(p) ? s_more : g_guest_heaps[2], p); }
-static void *MEMAllocFromExpHeapEx_(void *h, u32 n, int a) { return h && h == g_guest_heaps[2] ? def_alloc_ex(n, a) : xheap_alloc(h, n, a); }
-static void  MEMFreeToExpHeap_(void *h, void *p) { if (h && h == g_guest_heaps[2]) def_free(p); else xheap_free(h, p); }
+static void *MEMAllocFromExpHeapEx_(void *h, u32 n, int a) { HP(2, n >> 10); if (n > 1 << 20) LOG("HEAP alloc %u KB of %p", (unsigned)n >> 10, h); return h && h == g_guest_heaps[2] ? def_alloc_ex(n, a) : xheap_alloc(h, n, a); }
+static void  MEMFreeToExpHeap_(void *h, void *p) { if (p) HP(0, ((Blk *)p - 1)->size >> 10); if (p && ((Blk *)p - 1)->size > 1 << 20) LOG("HEAP free %p %u KB", p, (unsigned)((Blk *)p - 1)->size >> 10); if (h && h == g_guest_heaps[2]) def_free(p); else xheap_free(h, p); }
 static u32   MEMGetAllocatableSizeForExpHeapEx_(void *h, int a) {
     u32 n = xheap_largest(h, a < 0 ? -a : a), m = h && h == g_guest_heaps[2] && s_more ? xheap_largest(s_more, a < 0 ? -a : a) : 0; return n > m ? n : m;
 }
@@ -169,6 +173,9 @@ static void *MEMGetBaseHeapHandle_(u32 arena) { return arena == 0 ? g_guest_heap
 static void *(*hle_MEMAllocFromDefaultHeap)(u32) = def_alloc;
 static void *(*hle_MEMAllocFromDefaultHeapEx)(u32, s32) = def_alloc_ex;
 static void  (*hle_MEMFreeToDefaultHeap)(void *) = def_free;
+
+void *title_alloc(u32 n, s32 align) { return hle_MEMAllocFromDefaultHeapEx(n, align); }      // the title may have put its own there
+void title_free(void *p) { hle_MEMFreeToDefaultHeap(p); }
 
 void heaps_init(void) {
     g_guest_heaps[0] = fheap_create(g_mem1.base, g_mem1.size);
