@@ -1,7 +1,7 @@
 # WiiU4Wii
 
-Runs Wii U software and games on an original Wii. The Wii U's main CPU is from the same PowerPC family as
-the Wii's, so game code runs natively instead of being interpreted; the operating system, the
+WiiU4Wii runs Wii U software and games natively on the original Nintendo Wii. The Wii U's main CPU is from the same PowerPC family as
+the Wii's, so game code is ran natively instead of being interpreted; the operating system, the
 other two CPU cores and the graphics chip are emulated.
 
 Current version: **alpha 0.002**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
