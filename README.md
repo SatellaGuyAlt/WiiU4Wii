@@ -4,7 +4,7 @@ Runs Wii U software and games on an original Wii. The Wii U's main CPU is from t
 the Wii's, so game code runs natively instead of being interpreted; the operating system, the
 other two CPU cores and the graphics chip are emulated.
 
-Current version: **alpha 0.002**. [Click to go to the downloads.](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
+Current version: **alpha 0.002**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
 
 | | |
 |---|---|
