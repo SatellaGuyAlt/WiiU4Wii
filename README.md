@@ -23,9 +23,7 @@ Current version: **alpha 0.002**. Download: [Releases](https://github.com/geotic
 | Minecraft: Wii U Edition, menus | **19** | usable |
 | Minecraft: Wii U Edition, tutorial world | **2 to 3** | runs, too slow to play |
 
-These statistics were masured in a custom build of the Dolphin emulator (with ironically, a Starlet emulator). WiiU4Wii has not been
-tested on a real Wii yet, and will probably be slower or not start at all. The USB drive was simulated as an SSD of 35 MB/s; 
-a slow USB stick means longer loading and more stutter.
+These statistics were masured in a custom build of the Dolphin emulator (with ironically, a Starlet emulator). WiiU4Wii currently does not work on a real Wii; this will be fixed in the next update.
 
 ## New in 0.002
 
