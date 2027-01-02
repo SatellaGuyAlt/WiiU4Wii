@@ -1,3 +1,7 @@
+### Disclaimer
+This is a fork, not the original repo. I use this fork now to do whatever slop i want with Freebuff or another similar AI.
+Links are unchanged and will simply redirect you to the original repo by geoticraft-cyber.
+
 # WiiU4Wii
 
 WiiU4Wii runs Wii U software and games natively on the original Nintendo Wii. The Wii U's main CPU is from the same PowerPC family as
